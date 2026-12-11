@@ -5,8 +5,10 @@ import { isAbsolute, join, resolve } from 'path'
 import {
   Client,
   utils as sshUtils,
+  type AgentAuthMethod,
   type ClientChannel,
   type ConnectConfig,
+  type PublicKeyAuthMethod,
   type ServerHostKeyAlgorithm
 } from 'ssh2'
 
@@ -665,19 +667,22 @@ function buildServerHostKeyAlgorithms(knownKeyTypes: string[]): ServerHostKeyAlg
 }
 
 /**
- * Loads the first usable unencrypted private key and optional SSH agent path for authentication.
+ * Collects all readable unencrypted private key identities followed by the enabled SSH agent
+ * so `ssh2` tries every candidate in order if earlier keys are rejected by the server.
  *
  * @param {ResolvedSshHostConfig} config - Resolved SSH host configuration.
- * @returns {{ privateKey?: Buffer; agent?: string }} Non-interactive authentication fields for `ssh2`.
+ * @returns {(PublicKeyAuthMethod | AgentAuthMethod)[]} Ordered non-interactive authentication methods for `ssh2`.
  *
  * Called by:
  *   - DevserverSshPool.createConnectConfig()
  *
  * Calls:
- *   - existsSync(), readFileSync(), sshUtils.parseKey()
+ *   - existsSync(), readFileSync(), sshUtils.parseKey(), expandLocalSshPath(), homedir()
  */
-function resolveSshAuthOptions(config: ResolvedSshHostConfig): { privateKey?: Buffer; agent?: string } {
-  let privateKey: Buffer | undefined
+function resolveSshAuthMethods(
+  config: ResolvedSshHostConfig
+): (PublicKeyAuthMethod | AgentAuthMethod)[] {
+  const methods: (PublicKeyAuthMethod | AgentAuthMethod)[] = []
   let sawEncryptedKey = false
 
   for (const keyPath of config.identityFiles) {
@@ -691,8 +696,12 @@ function resolveSshAuthOptions(config: ResolvedSshHostConfig): { privateKey?: Bu
         }
         continue
       }
-      privateKey = rawKey
-      break
+      if (!parsed.isPrivateKey()) continue
+      methods.push({
+        type: 'publickey',
+        username: config.user,
+        key: parsed
+      })
     } catch {
       continue
     }
@@ -700,9 +709,11 @@ function resolveSshAuthOptions(config: ResolvedSshHostConfig): { privateKey?: Bu
 
   let agent: string | undefined
   const agentDisabled = config.identityAgent?.toLowerCase() === 'none'
-  if (!agentDisabled && (!privateKey || sawEncryptedKey)) {
+  if (!agentDisabled) {
     if (config.identityAgent && config.identityAgent.toLowerCase() !== 'ssh_auth_sock') {
-      agent = config.identityAgent
+      agent = config.identityAgent.startsWith('\\\\.\\pipe\\')
+        ? config.identityAgent
+        : expandLocalSshPath(config.identityAgent, join(homedir(), '.ssh'))
     } else if (process.env.SSH_AUTH_SOCK) {
       agent = process.env.SSH_AUTH_SOCK
     } else if (process.platform === 'win32') {
@@ -710,7 +721,15 @@ function resolveSshAuthOptions(config: ResolvedSshHostConfig): { privateKey?: Bu
     }
   }
 
-  if (!privateKey && !agent) {
+  if (agent) {
+    methods.push({
+      type: 'agent',
+      username: config.user,
+      agent
+    })
+  }
+
+  if (methods.length === 0) {
     throw new Error(
       sawEncryptedKey
         ? `SSH key for ${config.hostAlias} requires a passphrase or running ssh-agent`
@@ -718,7 +737,7 @@ function resolveSshAuthOptions(config: ResolvedSshHostConfig): { privateKey?: Bu
     )
   }
 
-  return { privateKey, agent }
+  return methods
 }
 
 /**
@@ -897,7 +916,7 @@ class DevserverSshPool {
    *   - connectNewClient()
    *
    * Calls:
-   *   - resolveSshHostConfig(), loadKnownHostKeys(), resolveSshAuthOptions(), buildServerHostKeyAlgorithms(), verifyKnownHostKey()
+   *   - resolveSshHostConfig(), loadKnownHostKeys(), resolveSshAuthMethods(), buildServerHostKeyAlgorithms(), verifyKnownHostKey()
    */
   private createConnectConfig(): ConnectConfig {
     const resolved = resolveSshHostConfig(REMOTE_HOST)
@@ -906,15 +925,14 @@ class DevserverSshPool {
       throw new Error(`No trusted SSH host key found in known_hosts for ${resolved.hostAlias} (${resolved.hostName})`)
     }
 
-    const auth = resolveSshAuthOptions(resolved)
+    const authMethods = resolveSshAuthMethods(resolved)
     const serverHostKey = buildServerHostKeyAlgorithms(knownKeys.keyTypes)
 
     return {
       host: resolved.hostName,
       port: resolved.port,
       username: resolved.user,
-      privateKey: auth.privateKey,
-      agent: auth.agent,
+      authHandler: authMethods,
       readyTimeout: SSH_CONNECT_TIMEOUT_MS,
       keepaliveInterval: SSH_KEEPALIVE_INTERVAL_MS,
       keepaliveCountMax: SSH_KEEPALIVE_COUNT_MAX,
