@@ -82,6 +82,13 @@ interface ResolvedSshHostConfig {
   identitiesOnly: boolean
   identityAgent: string | null
   knownHostsFiles: string[]
+  proxyJump: string | null
+}
+
+interface ProxyJumpHopSpec {
+  hostAlias: string
+  user?: string
+  port?: number
 }
 
 interface KnownHostVerificationSet {
@@ -555,6 +562,7 @@ function parseSshConfigFile(
     user?: string
     identitiesOnly?: boolean
     identityAgent?: string
+    proxyJump?: string
     identityFiles: string[]
     knownHostsFiles: string[]
   }
@@ -624,6 +632,11 @@ function parseSshConfigFile(
           state.identityAgent = tokens[0]
         }
         break
+      case 'proxyjump':
+        if (state.proxyJump === undefined) {
+          state.proxyJump = tokens[0]
+        }
+        break
       case 'identityfile':
         state.identityFiles.push(tokens[0])
         break
@@ -641,18 +654,22 @@ function parseSshConfigFile(
 }
 
 /**
- * Resolves connection parameters for the fixed SSH host alias from `~/.ssh/config`.
+ * Resolves connection parameters for an SSH host alias from `~/.ssh/config`.
  *
- * @param {string} hostAlias - Fixed SSH alias such as `devserver`.
- * @returns {ResolvedSshHostConfig} Effective host, port, user, keys, and known_hosts paths.
+ * @param {string} hostAlias - SSH host alias such as `devserver` or a jump-host alias.
+ * @param {{ user?: string; port?: number }} [overrides] - Explicit user/port overrides from a `ProxyJump` hop.
+ * @returns {ResolvedSshHostConfig} Effective host, port, user, keys, proxy jump, and known_hosts paths.
  *
  * Called by:
- *   - DevserverSshPool.createConnectConfig()
+ *   - resolveSshJumpChain()
  *
  * Calls:
  *   - homedir(), userInfo(), parseSshConfigFile(), expandLocalSshPath()
  */
-function resolveSshHostConfig(hostAlias: string): ResolvedSshHostConfig {
+function resolveSshHostConfig(
+  hostAlias: string,
+  overrides?: { user?: string; port?: number }
+): ResolvedSshHostConfig {
   const homeDir = homedir()
   const sshDir = join(homeDir, '.ssh')
   const state: {
@@ -661,6 +678,7 @@ function resolveSshHostConfig(hostAlias: string): ResolvedSshHostConfig {
     user?: string
     identitiesOnly?: boolean
     identityAgent?: string
+    proxyJump?: string
     identityFiles: string[]
     knownHostsFiles: string[]
   } = {
@@ -684,8 +702,8 @@ function resolveSshHostConfig(hostAlias: string): ResolvedSshHostConfig {
         return match
       })
     : hostAlias
-  const port = state.port ?? 22
-  const remoteUser = state.user || localUser
+  const port = overrides?.port ?? state.port ?? 22
+  const remoteUser = overrides?.user ?? state.user ?? localUser
   const tokenContext: SshTokenContext = {
     hostAlias,
     hostName,
@@ -735,8 +753,135 @@ function resolveSshHostConfig(hostAlias: string): ResolvedSshHostConfig {
     identityFiles: Array.from(new Set(identityFiles)),
     identitiesOnly,
     identityAgent: resolvedIdentityAgent,
-    knownHostsFiles: Array.from(new Set(knownHostsFiles))
+    knownHostsFiles: Array.from(new Set(knownHostsFiles)),
+    proxyJump: state.proxyJump ?? null
   }
+}
+
+/**
+ * Parses one `[ssh://][user@]host[:port]` jump-host specification from a `ProxyJump` directive.
+ *
+ * @param {string} rawHop - Single jump-host hop string.
+ * @returns {ProxyJumpHopSpec} Parsed host alias and optional user/port overrides.
+ *
+ * Called by:
+ *   - resolveSshJumpChain()
+ *
+ * Calls:
+ *   - None
+ */
+function parseProxyJumpHop(rawHop: string): ProxyJumpHopSpec {
+  let remaining = rawHop.trim()
+  if (remaining.toLowerCase().startsWith('ssh://')) {
+    remaining = remaining.slice(6)
+  }
+
+  let user: string | undefined
+  const atIndex = remaining.indexOf('@')
+  if (atIndex !== -1) {
+    const candidateUser = remaining.slice(0, atIndex).trim()
+    if (candidateUser) user = candidateUser
+    remaining = remaining.slice(atIndex + 1)
+  }
+
+  let hostAlias = remaining
+  let port: number | undefined
+
+  if (remaining.startsWith('[')) {
+    const closeBracket = remaining.indexOf(']')
+    if (closeBracket === -1) {
+      throw new Error(`Invalid ProxyJump host specification: ${rawHop}`)
+    }
+    hostAlias = remaining.slice(1, closeBracket).trim()
+    const portSuffix = remaining.slice(closeBracket + 1)
+    if (portSuffix.startsWith(':')) {
+      const parsedPort = Number.parseInt(portSuffix.slice(1), 10)
+      if (!Number.isInteger(parsedPort) || parsedPort < 1 || parsedPort > 65535) {
+        throw new Error(`Invalid ProxyJump port in specification: ${rawHop}`)
+      }
+      port = parsedPort
+    }
+  } else {
+    const firstColon = remaining.indexOf(':')
+    const lastColon = remaining.lastIndexOf(':')
+    if (firstColon !== -1 && firstColon === lastColon) {
+      hostAlias = remaining.slice(0, firstColon).trim()
+      const parsedPort = Number.parseInt(remaining.slice(firstColon + 1), 10)
+      if (!Number.isInteger(parsedPort) || parsedPort < 1 || parsedPort > 65535) {
+        throw new Error(`Invalid ProxyJump port in specification: ${rawHop}`)
+      }
+      port = parsedPort
+    }
+  }
+
+  if (!hostAlias) {
+    throw new Error(`Invalid ProxyJump host specification: ${rawHop}`)
+  }
+
+  return { hostAlias, user, port }
+}
+
+/**
+ * Resolves the full ordered SSH hop chain for a target host, honoring `ProxyJump` directives.
+ *
+ * @param {string} targetAlias - Target SSH alias such as `devserver`.
+ * @param {Set<string>} [visitedAliases] - Visited host aliases used to reject circular jump chains.
+ * @param {{ user?: string; port?: number }} [overrides] - Optional user/port overrides for the target hop.
+ * @returns {ResolvedSshHostConfig[]} Ordered hop list ending with the target host.
+ *
+ * Called by:
+ *   - DevserverSshPool.connectNewClient(), resolveSshJumpChain() (recursively for nested jump hosts)
+ *
+ * Calls:
+ *   - resolveSshHostConfig(), parseProxyJumpHop()
+ */
+function resolveSshJumpChain(
+  targetAlias: string,
+  visitedAliases: Set<string> = new Set<string>(),
+  overrides?: { user?: string; port?: number }
+): ResolvedSshHostConfig[] {
+  const normalizedAlias = targetAlias.toLowerCase()
+  if (visitedAliases.has(normalizedAlias)) {
+    throw new Error(`Circular ProxyJump configuration detected for ${targetAlias}`)
+  }
+  if (visitedAliases.size >= 8) {
+    throw new Error('ProxyJump chain exceeds maximum supported depth')
+  }
+
+  const nextVisited = new Set(visitedAliases)
+  nextVisited.add(normalizedAlias)
+
+  const targetConfig = resolveSshHostConfig(targetAlias, overrides)
+  if (!targetConfig.proxyJump || targetConfig.proxyJump.toLowerCase() === 'none') {
+    return [targetConfig]
+  }
+
+  const rawHops = targetConfig.proxyJump
+    .split(',')
+    .map((entry) => entry.trim())
+    .filter(Boolean)
+
+  if (rawHops.length === 0) {
+    return [targetConfig]
+  }
+
+  const chain: ResolvedSshHostConfig[] = []
+  for (let index = 0; index < rawHops.length; index += 1) {
+    const hopSpec = parseProxyJumpHop(rawHops[index])
+    if (index === 0) {
+      chain.push(...resolveSshJumpChain(hopSpec.hostAlias, nextVisited, { user: hopSpec.user, port: hopSpec.port }))
+    } else {
+      const normalizedHop = hopSpec.hostAlias.toLowerCase()
+      if (nextVisited.has(normalizedHop)) {
+        throw new Error(`Circular ProxyJump configuration detected for ${hopSpec.hostAlias}`)
+      }
+      nextVisited.add(normalizedHop)
+      chain.push(resolveSshHostConfig(hopSpec.hostAlias, { user: hopSpec.user, port: hopSpec.port }))
+    }
+  }
+
+  chain.push(targetConfig)
+  return chain
 }
 
 /**
@@ -1066,6 +1211,7 @@ function createFailureResult(
  */
 class DevserverSshPool {
   private client: Client | null = null
+  private jumpClients: Client[] = []
   private ready = false
   private connecting: Promise<Client> | null = null
   private connectionEpoch = 0
@@ -1144,18 +1290,19 @@ class DevserverSshPool {
   }
 
   /**
-   * Builds a verified `ssh2` ConnectConfig from `~/.ssh/config` and `~/.ssh/known_hosts`.
+   * Builds a verified `ssh2` ConnectConfig for one hop from its resolved SSH settings and `known_hosts`.
    *
-   * @returns {ConnectConfig} Verified connection configuration for `REMOTE_HOST`.
+   * @param {ResolvedSshHostConfig} resolved - Resolved SSH configuration for this hop.
+   * @param {ClientChannel} [sock] - Optional forwarded channel from a preceding `ProxyJump` hop.
+   * @returns {ConnectConfig} Verified connection configuration for `ssh2`.
    *
    * Called by:
-   *   - connectNewClient()
+   *   - connectSingleClient()
    *
    * Calls:
-   *   - resolveSshHostConfig(), loadKnownHostKeys(), resolveSshAuthMethods(), buildServerHostKeyAlgorithms(), verifyKnownHostKey()
+   *   - loadKnownHostKeys(), resolveSshAuthMethods(), buildServerHostKeyAlgorithms(), verifyKnownHostKey()
    */
-  private createConnectConfig(): ConnectConfig {
-    const resolved = resolveSshHostConfig(REMOTE_HOST)
+  private createConnectConfig(resolved: ResolvedSshHostConfig, sock?: ClientChannel): ConnectConfig {
     const knownKeys = loadKnownHostKeys(resolved)
     if (knownKeys.allowedKeys.length === 0) {
       throw new Error(`No trusted SSH host key found in known_hosts for ${resolved.hostAlias} (${resolved.hostName})`)
@@ -1165,8 +1312,7 @@ class DevserverSshPool {
     const serverHostKey = buildServerHostKeyAlgorithms(knownKeys.keyTypes)
 
     return {
-      host: resolved.hostName,
-      port: resolved.port,
+      ...(sock ? { sock } : { host: resolved.hostName, port: resolved.port }),
       username: resolved.user,
       authHandler: authMethods,
       readyTimeout: SSH_CONNECT_TIMEOUT_MS,
@@ -1178,40 +1324,38 @@ class DevserverSshPool {
   }
 
   /**
-   * Establishes a new `ssh2` connection and wires lifecycle handlers to clear stale state.
+   * Connects a single SSH hop (directly or over a forwarded jump-host stream).
    *
-   * @returns {Promise<Client>} Resolves once SSH authentication and handshake succeed.
+   * @param {ResolvedSshHostConfig} resolved - Resolved SSH configuration for the hop.
+   * @param {number} epoch - Connection pool epoch to detect concurrent teardown.
+   * @param {ClientChannel} [sock] - Optional forwarded channel from the previous jump hop.
+   * @returns {Promise<Client>} Ready ssh2 Client instance for this hop.
    *
    * Called by:
-   *   - acquireClient()
+   *   - connectNewClient()
    *
    * Calls:
-   *   - createConnectConfig(), evictClient()
+   *   - createConnectConfig()
    */
-  private connectNewClient(): Promise<Client> {
+  private connectSingleClient(
+    resolved: ResolvedSshHostConfig,
+    epoch: number,
+    sock?: ClientChannel
+  ): Promise<Client> {
     let config: ConnectConfig
     try {
-      config = this.createConnectConfig()
+      config = this.createConnectConfig(resolved, sock)
     } catch (error) {
       return Promise.reject(error instanceof Error ? error : new Error(sanitizeErrorMessage(error)))
     }
 
-    const epoch = this.connectionEpoch
     return new Promise<Client>((resolveClient, rejectClient) => {
       const client = new Client()
       let settled = false
 
-      const clearIfCurrent = (): void => {
-        if (this.client === client) {
-          this.client = null
-          this.ready = false
-        }
-      }
-
       const failBeforeReady = (error: Error): void => {
         if (settled) return
         settled = true
-        clearIfCurrent()
         try {
           client.end()
         } catch {
@@ -1226,23 +1370,15 @@ class DevserverSshPool {
           return
         }
         settled = true
-        this.client = client
-        this.ready = true
         resolveClient(client)
       })
 
       client.on('error', (error) => {
-        clearIfCurrent()
         failBeforeReady(error)
       })
 
       client.on('close', () => {
-        clearIfCurrent()
-        failBeforeReady(new Error(`SSH connection to ${REMOTE_HOST} closed before handshake completed`))
-      })
-
-      client.on('end', () => {
-        clearIfCurrent()
+        failBeforeReady(new Error(`SSH connection to ${resolved.hostAlias} closed before handshake completed`))
       })
 
       try {
@@ -1251,6 +1387,121 @@ class DevserverSshPool {
         failBeforeReady(error instanceof Error ? error : new Error(sanitizeErrorMessage(error)))
       }
     })
+  }
+
+  /**
+   * Opens a forwarded TCP stream from a connected jump host to the next hop in a `ProxyJump` chain.
+   *
+   * @param {Client} jumpClient - Connected jump-host SSH client.
+   * @param {string} dstHost - Next hop hostname or IP.
+   * @param {number} dstPort - Next hop TCP port.
+   * @returns {Promise<ClientChannel>} Forwarded duplex stream for `ssh2`'s `sock` option.
+   *
+   * Called by:
+   *   - connectNewClient()
+   *
+   * Calls:
+   *   - jumpClient.forwardOut()
+   */
+  private forwardToNextHop(jumpClient: Client, dstHost: string, dstPort: number): Promise<ClientChannel> {
+    return new Promise<ClientChannel>((resolveStream, rejectStream) => {
+      let settled = false
+      const timer = setTimeout(() => {
+        if (settled) return
+        settled = true
+        rejectStream(new Error(`Timed out forwarding SSH jump connection to ${dstHost}:${dstPort}`))
+      }, SSH_CONNECT_TIMEOUT_MS)
+
+      try {
+        jumpClient.forwardOut('127.0.0.1', 0, dstHost, dstPort, (error, stream) => {
+          clearTimeout(timer)
+          if (settled) {
+            stream?.close()
+            return
+          }
+          settled = true
+          if (error || !stream) {
+            rejectStream(error ?? new Error(`Failed to forward SSH jump connection to ${dstHost}:${dstPort}`))
+            return
+          }
+          resolveStream(stream)
+        })
+      } catch (error) {
+        clearTimeout(timer)
+        if (!settled) {
+          settled = true
+          rejectStream(error instanceof Error ? error : new Error(sanitizeErrorMessage(error)))
+        }
+      }
+    })
+  }
+
+  /**
+   * Establishes a new `ssh2` connection (following any configured `ProxyJump` chain) and wires lifecycle handlers.
+   *
+   * @returns {Promise<Client>} Resolves once the target SSH authentication and handshake succeed.
+   *
+   * Called by:
+   *   - acquireClient()
+   *
+   * Calls:
+   *   - resolveSshJumpChain(), connectSingleClient(), forwardToNextHop(), closeClients(), evictClient()
+   */
+  private async connectNewClient(): Promise<Client> {
+    const epoch = this.connectionEpoch
+    const chain = resolveSshJumpChain(REMOTE_HOST)
+    const openedClients: Client[] = []
+
+    try {
+      let currentClient = await this.connectSingleClient(chain[0], epoch)
+      openedClients.push(currentClient)
+
+      for (let index = 1; index < chain.length; index += 1) {
+        if (epoch !== this.connectionEpoch) {
+          throw new Error('SSH connection pool closed')
+        }
+        const nextHop = chain[index]
+        const forwardedSock = await this.forwardToNextHop(currentClient, nextHop.hostName, nextHop.port)
+        try {
+          currentClient = await this.connectSingleClient(nextHop, epoch, forwardedSock)
+        } catch (error) {
+          try {
+            forwardedSock.close()
+          } catch {
+            // Ignore cleanup errors on failed jump streams.
+          }
+          throw error
+        }
+        openedClients.push(currentClient)
+      }
+
+      if (epoch !== this.connectionEpoch) {
+        throw new Error('SSH connection pool closed')
+      }
+
+      const targetClient = openedClients[openedClients.length - 1]
+      const intermediateClients = openedClients.slice(0, -1)
+      this.client = targetClient
+      this.jumpClients = intermediateClients
+      this.ready = true
+
+      const onChainDisconnect = (): void => {
+        if (this.client === targetClient) {
+          this.evictClient(targetClient)
+        }
+      }
+
+      for (const hopClient of openedClients) {
+        hopClient.on('error', onChainDisconnect)
+        hopClient.on('close', onChainDisconnect)
+        hopClient.on('end', onChainDisconnect)
+      }
+
+      return targetClient
+    } catch (error) {
+      this.closeClients(openedClients)
+      throw error
+    }
   }
 
   /**
@@ -1300,27 +1551,49 @@ class DevserverSshPool {
   }
 
   /**
-   * Removes and closes a specific SSH client instance.
+   * Safely ends an array of SSH clients in reverse hop order (target first, then jump hosts).
    *
-   * @param {Client} client - Client to evict from the pool.
+   * @param {Client[]} clients - Clients to close.
    * @returns {void}
    *
    * Called by:
-   *   - openExecChannel(), close()
+   *   - connectNewClient(), evictClient()
    *
    * Calls:
    *   - client.end()
    */
+  private closeClients(clients: Client[]): void {
+    for (let index = clients.length - 1; index >= 0; index -= 1) {
+      try {
+        clients[index].end()
+      } catch {
+        // Ignore errors while tearing down stale SSH clients.
+      }
+    }
+  }
+
+  /**
+   * Removes and closes a specific SSH client instance along with any associated jump-host clients.
+   *
+   * @param {Client} client - Target client to evict from the pool.
+   * @returns {void}
+   *
+   * Called by:
+   *   - openExecChannel(), close(), connectNewClient() disconnect handlers
+   *
+   * Calls:
+   *   - closeClients()
+   */
   private evictClient(client: Client): void {
     if (this.client === client) {
+      const chainToClose = [...this.jumpClients, client]
       this.client = null
+      this.jumpClients = []
       this.ready = false
+      this.closeClients(chainToClose)
+      return
     }
-    try {
-      client.end()
-    } catch {
-      // Ignore errors while tearing down stale SSH clients.
-    }
+    this.closeClients([client])
   }
 }
 
