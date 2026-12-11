@@ -685,7 +685,7 @@ function evaluateSshMatchClause(
  * @param {string} hostAlias - Fixed SSH host alias to resolve.
  * @param {string} sshDir - Base `~/.ssh` directory.
  * @param {Set<string>} activeStack - Active include call stack used to reject circular includes.
- * @param {{ hostName?: string; port?: number; user?: string; identitiesOnly?: boolean; identityAgent?: string; proxyJump?: string; identityFiles: string[]; knownHostsFiles: string[]; sawFinalMatch: boolean }} state - Accumulated OpenSSH options.
+ * @param {{ hostName?: string; port?: number; user?: string; identitiesOnly?: boolean; identityAgent?: string; proxyJump?: string; identityFiles: string[]; knownHostsFiles?: string[]; sawFinalMatch: boolean }} state - Accumulated OpenSSH options.
  * @param {{ localUser: string; userOverride?: string; finalPass: boolean; inheritedMatch?: boolean }} options - Pass and user evaluation options.
  * @returns {void}
  *
@@ -708,7 +708,7 @@ function parseSshConfigFile(
     identityAgent?: string
     proxyJump?: string
     identityFiles: string[]
-    knownHostsFiles: string[]
+    knownHostsFiles?: string[]
     sawFinalMatch: boolean
   },
   options: {
@@ -809,10 +809,8 @@ function parseSshConfigFile(
           state.identityFiles.push(tokens[0])
           break
         case 'userknownhostsfile':
-          for (const knownPath of tokens) {
-            if (knownPath.toLowerCase() !== 'none') {
-              state.knownHostsFiles.push(knownPath)
-            }
+          if (state.knownHostsFiles === undefined) {
+            state.knownHostsFiles = tokens.filter((knownPath) => knownPath.toLowerCase() !== 'none')
           }
           break
         default:
@@ -858,11 +856,10 @@ function resolveSshHostConfig(
     identityAgent?: string
     proxyJump?: string
     identityFiles: string[]
-    knownHostsFiles: string[]
+    knownHostsFiles?: string[]
     sawFinalMatch: boolean
   } = {
     identityFiles: [],
-    knownHostsFiles: [],
     sawFinalMatch: false
   }
 
@@ -906,12 +903,9 @@ function resolveSshHostConfig(
       ? expandedIdentityFiles
       : [...expandedIdentityFiles, ...defaultIdentityFiles]
 
-  const expandedKnownHostsFiles = state.knownHostsFiles.map((rawPath) =>
-    expandLocalSshPath(rawPath, sshDir, tokenContext)
-  )
   const knownHostsFiles =
-    expandedKnownHostsFiles.length > 0
-      ? expandedKnownHostsFiles
+    state.knownHostsFiles !== undefined
+      ? state.knownHostsFiles.map((rawPath) => expandLocalSshPath(rawPath, sshDir, tokenContext))
       : [join(sshDir, 'known_hosts'), join(sshDir, 'known_hosts2')]
 
   let resolvedIdentityAgent: string | null = null
