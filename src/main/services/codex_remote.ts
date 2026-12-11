@@ -3,13 +3,20 @@ import { existsSync, readdirSync, readFileSync, statSync } from 'fs'
 import { homedir, userInfo } from 'os'
 import { isAbsolute, join, parse as parsePath, resolve } from 'path'
 import {
+  BaseAgent,
   Client,
+  createAgent,
   utils as sshUtils,
   type AgentAuthMethod,
   type ClientChannel,
   type ConnectConfig,
+  type IdentityCallback,
+  type KnownPublicKeys,
+  type ParsedKey,
   type PublicKeyAuthMethod,
-  type ServerHostKeyAlgorithm
+  type ServerHostKeyAlgorithm,
+  type SignCallback,
+  type SigningRequestOptions
 } from 'ssh2'
 
 export type CodexRemoteAccountId = 'a' | 'b'
@@ -740,7 +747,11 @@ function parseSshConfigFile(
       if (tokens.length === 0) continue
 
       if (parsed.key === 'host') {
-        activeBlockMatches = matchesHostPatterns(hostAlias, tokens)
+        const hostTarget =
+          options.finalPass && state.hostName
+            ? expandHostNameValue(state.hostName, hostAlias)
+            : hostAlias
+        activeBlockMatches = matchesHostPatterns(hostTarget, tokens)
         continue
       }
 
@@ -1221,8 +1232,222 @@ function buildServerHostKeyAlgorithms(knownKeyTypes: string[]): ServerHostKeyAlg
 }
 
 /**
+ * Extracts unencrypted SSH public key blobs from an OpenSSH v1 private key file header
+ * so encrypted keys can still be matched against SSH agent identities even without a `.pub` file.
+ *
+ * @param {Buffer} rawKey - Raw contents of an OpenSSH private key file.
+ * @returns {Buffer[]} Extracted public key blobs in wire format.
+ *
+ * Called by:
+ *   - collectIdentityPublicKeys()
+ *
+ * Calls:
+ *   - None
+ */
+function extractOpenSshHeaderPublicKeys(rawKey: Buffer): Buffer[] {
+  const lines = rawKey.toString('utf8').split(/\r?\n/).map((line) => line.trim())
+  const beginIndex = lines.findIndex(
+    (line) => line.startsWith('-----') && line.endsWith('-----') && line.includes('OPENSSH') && line.includes('BEGIN')
+  )
+  if (beginIndex === -1) return []
+  const endIndex = lines.findIndex(
+    (line, index) =>
+      index > beginIndex && line.startsWith('-----') && line.endsWith('-----') && line.includes('END')
+  )
+  if (endIndex === -1) return []
+
+  const decoded = Buffer.from(lines.slice(beginIndex + 1, endIndex).join(''), 'base64')
+  const magic = Buffer.from('openssh-key-v1\0', 'ascii')
+  if (decoded.length < magic.length || !decoded.subarray(0, magic.length).equals(magic)) {
+    return []
+  }
+
+  let offset = magic.length
+  const readLengthPrefixed = (): Buffer | null => {
+    if (offset + 4 > decoded.length) return null
+    const length = decoded.readUInt32BE(offset)
+    offset += 4
+    if (offset + length > decoded.length) return null
+    const slice = decoded.subarray(offset, offset + length)
+    offset += length
+    return slice
+  }
+
+  // Skip ciphername, kdfname, and kdfoptions.
+  if (!readLengthPrefixed() || !readLengthPrefixed() || !readLengthPrefixed()) {
+    return []
+  }
+
+  if (offset + 4 > decoded.length) return []
+  const keyCount = decoded.readUInt32BE(offset)
+  offset += 4
+  if (keyCount === 0 || keyCount > 16) return []
+
+  const publicKeys: Buffer[] = []
+  for (let index = 0; index < keyCount; index += 1) {
+    const pubBlob = readLengthPrefixed()
+    if (!pubBlob) break
+    if (pubBlob.length > 0) publicKeys.push(Buffer.from(pubBlob))
+  }
+  return publicKeys
+}
+
+/**
+ * Extracts public key blobs associated with one configured `IdentityFile` path
+ * from the file itself (including OpenSSH private key headers) and its companion `.pub` file.
+ *
+ * @param {string} keyPath - Expanded `IdentityFile` path.
+ * @param {Buffer | null} rawKey - Pre-read file contents when the primary file exists.
+ * @returns {Buffer[]} Public key blobs for matching against SSH agent identities.
+ *
+ * Called by:
+ *   - resolveSshAuthMethods()
+ *
+ * Calls:
+ *   - existsSync(), readFileSync(), sshUtils.parseKey(), extractOpenSshHeaderPublicKeys()
+ */
+function collectIdentityPublicKeys(keyPath: string, rawKey: Buffer | null): Buffer[] {
+  const blobs: Buffer[] = []
+  const addBlob = (blob: Buffer): void => {
+    if (blob.length === 0) return
+    if (blobs.some((existing) => existing.length === blob.length && timingSafeEqual(existing, blob))) return
+    blobs.push(blob)
+  }
+
+  if (rawKey) {
+    const parsed = sshUtils.parseKey(rawKey)
+    if (!(parsed instanceof Error)) {
+      addBlob(parsed.getPublicSSH())
+    } else {
+      for (const headerKey of extractOpenSshHeaderPublicKeys(rawKey)) {
+        addBlob(headerKey)
+      }
+    }
+  }
+
+  const companionPubPath = keyPath.endsWith('.pub') ? null : `${keyPath}.pub`
+  if (companionPubPath && existsSync(companionPubPath)) {
+    try {
+      const parsedPub = sshUtils.parseKey(readFileSync(companionPubPath))
+      if (!(parsedPub instanceof Error)) {
+        addBlob(parsedPub.getPublicSSH())
+      }
+    } catch {
+      // Ignore unreadable companion .pub files.
+    }
+  }
+
+  return blobs
+}
+
+/**
+ * Extracts the wire-format SSH public key blob from an identity entry returned by an `ssh2` agent.
+ * Handles raw buffers/strings, `ParsedKey`, and nested `{ pubKey }` `PublicKeyEntry` wrappers.
+ *
+ * @param {unknown} entry - Identity entry from `BaseAgent.getIdentities()`.
+ * @returns {Buffer | null} Wire-format public key blob or null when unparseable.
+ *
+ * Called by:
+ *   - FilteredSshAgent.getIdentities()
+ *
+ * Calls:
+ *   - sshUtils.parseKey()
+ */
+function extractAgentKeyBlob(entry: unknown): Buffer | null {
+  let current: unknown = entry
+  for (let depth = 0; depth < 3 && typeof current === 'object' && current !== null && 'pubKey' in current; depth += 1) {
+    current = (current as { pubKey: unknown }).pubKey
+  }
+  if (typeof current === 'object' && current !== null && 'getPublicSSH' in current) {
+    return (current as ParsedKey).getPublicSSH()
+  }
+  if (typeof current === 'string' || Buffer.isBuffer(current)) {
+    const parsed = sshUtils.parseKey(current)
+    return parsed instanceof Error ? null : parsed.getPublicSSH()
+  }
+  return null
+}
+
+/**
+ * Wraps an `ssh2` SSH agent so `IdentitiesOnly yes` exposes only keys matching configured `IdentityFile`s.
+ */
+class FilteredSshAgent extends BaseAgent {
+  constructor(
+    private readonly delegate: BaseAgent,
+    private readonly allowedPublicKeys: Buffer[]
+  ) {
+    super()
+  }
+
+  /**
+   * Retrieves identities from the underlying agent filtered to configured public keys in priority order.
+   *
+   * @param {IdentityCallback} cb - Callback receiving matched identities or an agent error.
+   * @returns {void}
+   *
+   * Called by:
+   *   - ssh2 AgentContext during authentication
+   *
+   * Calls:
+   *   - delegate.getIdentities(), extractAgentKeyBlob(), timingSafeEqual()
+   */
+  getIdentities(cb: IdentityCallback): void {
+    this.delegate.getIdentities((error, keys) => {
+      if (error || !Array.isArray(keys)) {
+        cb(error ?? new Error('Failed to retrieve identities from SSH agent'))
+        return
+      }
+
+      const matched: KnownPublicKeys = []
+      for (const allowedBlob of this.allowedPublicKeys) {
+        for (const candidate of keys) {
+          const candidateBlob = extractAgentKeyBlob(candidate)
+          if (candidateBlob && candidateBlob.length === allowedBlob.length && timingSafeEqual(candidateBlob, allowedBlob)) {
+            matched.push(candidate)
+            break
+          }
+        }
+      }
+
+      cb(null, matched)
+    })
+  }
+
+  /**
+   * Delegates signing requests for an already-filtered identity to the underlying SSH agent.
+   *
+   * @param {string | Buffer | ParsedKey} pubKey - Selected identity key.
+   * @param {Buffer} data - Payload to sign.
+   * @param {SigningRequestOptions | SignCallback} optionsOrCb - Optional signing flags or callback.
+   * @param {SignCallback} [cb] - Callback when signing options are provided.
+   * @returns {void}
+   *
+   * Called by:
+   *   - ssh2 AgentContext during authentication
+   *
+   * Calls:
+   *   - delegate.sign()
+   */
+  sign(pubKey: string | Buffer | ParsedKey, data: Buffer, options: SigningRequestOptions, cb?: SignCallback): void
+  sign(pubKey: string | Buffer | ParsedKey, data: Buffer, cb: SignCallback): void
+  sign(
+    pubKey: string | Buffer | ParsedKey,
+    data: Buffer,
+    optionsOrCb: SigningRequestOptions | SignCallback,
+    cb?: SignCallback
+  ): void {
+    if (typeof optionsOrCb === 'function') {
+      this.delegate.sign(pubKey, data, optionsOrCb)
+      return
+    }
+    this.delegate.sign(pubKey, data, optionsOrCb, cb)
+  }
+}
+
+/**
  * Collects all readable unencrypted private key identities followed by the enabled SSH agent
  * so `ssh2` tries every candidate in order if earlier keys are rejected by the server.
+ * When `IdentitiesOnly yes` is configured, restricts agent identities to configured `IdentityFile`s.
  *
  * @param {ResolvedSshHostConfig} config - Resolved SSH host configuration.
  * @returns {(PublicKeyAuthMethod | AgentAuthMethod)[]} Ordered non-interactive authentication methods for `ssh2`.
@@ -1231,56 +1456,86 @@ function buildServerHostKeyAlgorithms(knownKeyTypes: string[]): ServerHostKeyAlg
  *   - DevserverSshPool.createConnectConfig()
  *
  * Calls:
- *   - existsSync(), readFileSync(), sshUtils.parseKey(), expandLocalSshPath(), homedir()
+ *   - existsSync(), readFileSync(), sshUtils.parseKey(), collectIdentityPublicKeys(), createAgent(), expandLocalSshPath(), homedir()
  */
 function resolveSshAuthMethods(
   config: ResolvedSshHostConfig
 ): (PublicKeyAuthMethod | AgentAuthMethod)[] {
   const methods: (PublicKeyAuthMethod | AgentAuthMethod)[] = []
+  const allowedAgentPublicKeys: Buffer[] = []
   let sawEncryptedKey = false
 
+  const addAllowedAgentKey = (blob: Buffer): void => {
+    if (allowedAgentPublicKeys.some((existing) => existing.length === blob.length && timingSafeEqual(existing, blob))) {
+      return
+    }
+    allowedAgentPublicKeys.push(blob)
+  }
+
   for (const keyPath of config.identityFiles) {
-    if (!existsSync(keyPath)) continue
-    try {
-      const rawKey = readFileSync(keyPath)
+    let rawKey: Buffer | null = null
+    if (existsSync(keyPath)) {
+      try {
+        rawKey = readFileSync(keyPath)
+      } catch {
+        rawKey = null
+      }
+    }
+
+    let addedDirectPrivateKey = false
+    if (rawKey) {
       const parsed = sshUtils.parseKey(rawKey)
       if (parsed instanceof Error) {
         if (/encrypted|passphrase/i.test(parsed.message)) {
           sawEncryptedKey = true
         }
-        continue
+      } else if (parsed.isPrivateKey()) {
+        methods.push({
+          type: 'publickey',
+          username: config.user,
+          key: parsed
+        })
+        addedDirectPrivateKey = true
       }
-      if (!parsed.isPrivateKey()) continue
-      methods.push({
-        type: 'publickey',
-        username: config.user,
-        key: parsed
-      })
-    } catch {
-      continue
+    }
+
+    if (config.identitiesOnly && !addedDirectPrivateKey) {
+      for (const pubBlob of collectIdentityPublicKeys(keyPath, rawKey)) {
+        addAllowedAgentKey(pubBlob)
+      }
     }
   }
 
-  let agent: string | undefined
+  let agentTarget: string | undefined
   const agentDisabled = config.identityAgent?.toLowerCase() === 'none'
   if (!agentDisabled) {
     if (config.identityAgent && config.identityAgent.toLowerCase() !== 'ssh_auth_sock') {
-      agent = config.identityAgent.startsWith('\\\\.\\pipe\\')
+      agentTarget = config.identityAgent.startsWith('\\\\.\\pipe\\')
         ? config.identityAgent
         : expandLocalSshPath(config.identityAgent, join(homedir(), '.ssh'))
     } else if (process.env.SSH_AUTH_SOCK) {
-      agent = process.env.SSH_AUTH_SOCK
+      agentTarget = process.env.SSH_AUTH_SOCK
     } else if (process.platform === 'win32') {
-      agent = WINDOWS_SSH_AGENT_PIPE
+      agentTarget = WINDOWS_SSH_AGENT_PIPE
     }
   }
 
-  if (agent) {
-    methods.push({
-      type: 'agent',
-      username: config.user,
-      agent
-    })
+  if (agentTarget) {
+    if (config.identitiesOnly) {
+      if (allowedAgentPublicKeys.length > 0) {
+        methods.push({
+          type: 'agent',
+          username: config.user,
+          agent: new FilteredSshAgent(createAgent(agentTarget), allowedAgentPublicKeys)
+        })
+      }
+    } else {
+      methods.push({
+        type: 'agent',
+        username: config.user,
+        agent: agentTarget
+      })
+    }
   }
 
   if (methods.length === 0) {
