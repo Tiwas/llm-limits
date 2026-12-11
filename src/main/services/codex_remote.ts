@@ -331,22 +331,24 @@ function matchesWildcard(candidate: string, pattern: string): boolean {
 /**
  * Evaluates an OpenSSH pattern list supporting positive and `!`-negated patterns.
  *
- * @param {string} candidate - Host alias or address to test.
- * @param {string[]} patterns - Pattern tokens from `Host` or `known_hosts`.
+ * @param {string} candidate - String value to test.
+ * @param {string[]} patterns - Pattern tokens from `Host`, `Match`, or `known_hosts`.
+ * @param {boolean} [caseInsensitive=true] - Whether to compare case-insensitively.
  * @returns {boolean} True when at least one positive pattern matches and no negated pattern matches.
  *
  * Called by:
- *   - parseSshConfigFile(), matchesKnownHostField()
+ *   - matchesHostPatterns(), evaluateSshMatchClause()
  *
  * Calls:
  *   - matchesWildcard()
  */
-function matchesHostPatterns(candidate: string, patterns: string[]): boolean {
-  const normalizedCandidate = candidate.toLowerCase()
+function matchesPatternList(candidate: string, patterns: string[], caseInsensitive = true): boolean {
+  const normalizedCandidate = caseInsensitive ? candidate.toLowerCase() : candidate
   let matched = false
 
   for (const rawPattern of patterns) {
-    const pattern = rawPattern.trim().toLowerCase()
+    const trimmed = rawPattern.trim()
+    const pattern = caseInsensitive ? trimmed.toLowerCase() : trimmed
     if (!pattern) continue
     if (pattern.startsWith('!')) {
       if (matchesWildcard(normalizedCandidate, pattern.slice(1))) return false
@@ -358,6 +360,23 @@ function matchesHostPatterns(candidate: string, patterns: string[]): boolean {
   }
 
   return matched
+}
+
+/**
+ * Evaluates an OpenSSH host pattern list supporting positive and `!`-negated patterns.
+ *
+ * @param {string} candidate - Host alias or address to test.
+ * @param {string[]} patterns - Pattern tokens from `Host` or `known_hosts`.
+ * @returns {boolean} True when at least one positive pattern matches and no negated pattern matches.
+ *
+ * Called by:
+ *   - parseSshConfigFile(), matchesKnownHostField()
+ *
+ * Calls:
+ *   - matchesPatternList()
+ */
+function matchesHostPatterns(candidate: string, patterns: string[]): boolean {
+  return matchesPatternList(candidate, patterns, true)
 }
 
 /**
@@ -536,20 +555,147 @@ function expandSshIncludePaths(rawPattern: string, sshDir: string): string[] {
 }
 
 /**
- * Parses an OpenSSH config file (including wildcard `Include` files) into first-match host options.
+ * Expands `%%` and `%h` tokens inside an OpenSSH `HostName` value.
+ *
+ * @param {string} rawHostName - Raw `HostName` directive value.
+ * @param {string} hostAlias - Original host alias.
+ * @returns {string} Effective hostname for matching and connection.
+ *
+ * Called by:
+ *   - parseSshConfigFile(), resolveSshHostConfig()
+ *
+ * Calls:
+ *   - None
+ */
+function expandHostNameValue(rawHostName: string, hostAlias: string): string {
+  return rawHostName.replace(/%(.)/g, (match, token: string) => {
+    if (token === '%') return '%'
+    if (token === 'h') return hostAlias
+    return match
+  })
+}
+
+/**
+ * Evaluates an OpenSSH `Match` directive against the current resolved host and user context.
+ * Supports `all`, `final`, `host`, `originalhost`, `user`, `localuser`, `!` negation, and `key=value` syntax.
+ * Unsupported or shell-executing criteria (`canonical`, `exec`, etc.) safely evaluate to non-matching.
+ *
+ * @param {string[]} tokens - Parsed tokens following the `Match` keyword.
+ * @param {{ hostAlias: string; hostName: string; remoteUser: string; localUser: string; finalPass: boolean }} context - Current match evaluation context.
+ * @returns {{ matched: boolean; sawFinal: boolean }} Whether the block applies in this pass and whether `final` was present.
+ *
+ * Called by:
+ *   - parseSshConfigFile()
+ *
+ * Calls:
+ *   - matchesPatternList()
+ */
+function evaluateSshMatchClause(
+  tokens: string[],
+  context: {
+    hostAlias: string
+    hostName: string
+    remoteUser: string
+    localUser: string
+    finalPass: boolean
+  }
+): { matched: boolean; sawFinal: boolean } {
+  let sawFinal = false
+  let sawCanonical = false
+  let matched = true
+  let sawCriterion = false
+
+  for (let index = 0; index < tokens.length; index += 1) {
+    const token = tokens[index]
+    const eqIndex = token.indexOf('=')
+    const rawKey = eqIndex !== -1 ? token.slice(0, eqIndex) : token
+    const inlineValue = eqIndex !== -1 ? token.slice(eqIndex + 1) : undefined
+    const negated = rawKey.startsWith('!')
+    const key = (negated ? rawKey.slice(1) : rawKey).toLowerCase()
+
+    if (key === 'final') {
+      sawFinal = true
+      continue
+    }
+
+    if (key === 'canonical') {
+      sawCanonical = true
+      continue
+    }
+
+    if (key === 'all') {
+      sawCriterion = true
+      if (negated) matched = false
+      continue
+    }
+
+    const value = inlineValue !== undefined ? inlineValue : tokens[index + 1]
+    if (inlineValue === undefined) {
+      index += 1
+    }
+    if (value === undefined) {
+      matched = false
+      break
+    }
+
+    sawCriterion = true
+    const patterns = value.split(',').filter(Boolean)
+
+    let rawOk = false
+    switch (key) {
+      case 'host':
+        rawOk = matchesPatternList(context.hostName, patterns, true)
+        break
+      case 'originalhost':
+        rawOk = matchesPatternList(context.hostAlias, patterns, true)
+        break
+      case 'user':
+        rawOk = matchesPatternList(context.remoteUser, patterns, false)
+        break
+      case 'localuser':
+        rawOk = matchesPatternList(context.localUser, patterns, process.platform === 'win32')
+        break
+      default:
+        // Do not execute external commands (`exec`) or guess unsupported predicates.
+        matched = false
+        continue
+    }
+
+    const criterionMatched = negated ? !rawOk : rawOk
+    if (!criterionMatched) {
+      matched = false
+    }
+  }
+
+  if (sawCanonical || (!sawCriterion && !sawFinal)) {
+    return { matched: false, sawFinal }
+  }
+  if (!context.finalPass && sawFinal) {
+    return { matched: false, sawFinal: true }
+  }
+  if (context.finalPass && !sawFinal) {
+    return { matched: false, sawFinal }
+  }
+
+  return { matched, sawFinal }
+}
+
+/**
+ * Parses an OpenSSH config file (including wildcard `Include` files and `Match` blocks) into first-match host options.
  *
  * @param {string} filePath - Absolute path to the SSH config file.
  * @param {string} hostAlias - Fixed SSH host alias to resolve.
  * @param {string} sshDir - Base `~/.ssh` directory.
  * @param {Set<string>} visited - Active/visited files to guard against recursive includes.
- * @param {{ hostName?: string; port?: number; user?: string; identitiesOnly?: boolean; identityAgent?: string; identityFiles: string[]; knownHostsFiles: string[] }} state - Accumulated OpenSSH options.
+ * @param {{ hostName?: string; port?: number; user?: string; identitiesOnly?: boolean; identityAgent?: string; proxyJump?: string; identityFiles: string[]; knownHostsFiles: string[]; sawFinalMatch: boolean }} state - Accumulated OpenSSH options.
+ * @param {{ localUser: string; userOverride?: string; finalPass: boolean; inheritedMatch?: boolean }} options - Pass and user evaluation options.
  * @returns {void}
  *
  * Called by:
  *   - resolveSshHostConfig(), parseSshConfigFile() (recursively for Include)
  *
  * Calls:
- *   - existsSync(), readFileSync(), parseSshConfigLine(), splitSshValueTokens(), matchesHostPatterns(), expandSshIncludePaths()
+ *   - existsSync(), readFileSync(), parseSshConfigLine(), splitSshValueTokens(), matchesHostPatterns(), evaluateSshMatchClause(), expandHostNameValue(), expandSshIncludePaths()
  */
 function parseSshConfigFile(
   filePath: string,
@@ -565,6 +711,13 @@ function parseSshConfigFile(
     proxyJump?: string
     identityFiles: string[]
     knownHostsFiles: string[]
+    sawFinalMatch: boolean
+  },
+  options: {
+    localUser: string
+    userOverride?: string
+    finalPass: boolean
+    inheritedMatch?: boolean
   }
 ): void {
   const normalizedFile = resolve(filePath)
@@ -578,7 +731,9 @@ function parseSshConfigFile(
     return
   }
 
-  let activeBlockMatches = true
+  let activeBlockMatches = options.inheritedMatch ?? !options.finalPass
+  let beforeFirstSection = true
+
   for (const rawLine of contents.split(/\r?\n/)) {
     const parsed = parseSshConfigLine(rawLine)
     if (!parsed) continue
@@ -587,26 +742,46 @@ function parseSshConfigFile(
     if (tokens.length === 0) continue
 
     if (parsed.key === 'host') {
-      activeBlockMatches = matchesHostPatterns(hostAlias, tokens)
+      beforeFirstSection = false
+      activeBlockMatches = options.finalPass ? false : matchesHostPatterns(hostAlias, tokens)
       continue
     }
 
     if (parsed.key === 'match') {
-      activeBlockMatches = false
+      beforeFirstSection = false
+      const currentHostName = state.hostName ? expandHostNameValue(state.hostName, hostAlias) : hostAlias
+      const currentRemoteUser = options.userOverride ?? state.user ?? options.localUser
+      const evaluation = evaluateSshMatchClause(tokens, {
+        hostAlias,
+        hostName: currentHostName,
+        remoteUser: currentRemoteUser,
+        localUser: options.localUser,
+        finalPass: options.finalPass
+      })
+      if (evaluation.sawFinal) {
+        state.sawFinalMatch = true
+      }
+      activeBlockMatches = evaluation.matched
+      continue
+    }
+
+    if (parsed.key === 'include') {
+      const shouldTraverse = activeBlockMatches || (options.finalPass && beforeFirstSection)
+      if (!shouldTraverse) continue
+      for (const target of tokens) {
+        for (const includeFile of expandSshIncludePaths(target, sshDir)) {
+          parseSshConfigFile(includeFile, hostAlias, sshDir, visited, state, {
+            ...options,
+            inheritedMatch: activeBlockMatches
+          })
+        }
+      }
       continue
     }
 
     if (!activeBlockMatches) continue
 
     switch (parsed.key) {
-      case 'include': {
-        for (const target of tokens) {
-          for (const includeFile of expandSshIncludePaths(target, sshDir)) {
-            parseSshConfigFile(includeFile, hostAlias, sshDir, visited, state)
-          }
-        }
-        break
-      }
       case 'hostname':
         if (!state.hostName) state.hostName = tokens[0]
         break
@@ -664,7 +839,7 @@ function parseSshConfigFile(
  *   - resolveSshJumpChain()
  *
  * Calls:
- *   - homedir(), userInfo(), parseSshConfigFile(), expandLocalSshPath()
+ *   - homedir(), userInfo(), parseSshConfigFile(), expandHostNameValue(), expandLocalSshPath()
  */
 function resolveSshHostConfig(
   hostAlias: string,
@@ -672,6 +847,13 @@ function resolveSshHostConfig(
 ): ResolvedSshHostConfig {
   const homeDir = homedir()
   const sshDir = join(homeDir, '.ssh')
+  let localUser = ''
+  try {
+    localUser = userInfo().username
+  } catch {
+    localUser = process.env.USERNAME || process.env.USER || ''
+  }
+
   const state: {
     hostName?: string
     port?: number
@@ -681,27 +863,28 @@ function resolveSshHostConfig(
     proxyJump?: string
     identityFiles: string[]
     knownHostsFiles: string[]
+    sawFinalMatch: boolean
   } = {
     identityFiles: [],
-    knownHostsFiles: []
+    knownHostsFiles: [],
+    sawFinalMatch: false
   }
 
-  parseSshConfigFile(join(sshDir, 'config'), hostAlias, sshDir, new Set<string>(), state)
-
-  let localUser = ''
-  try {
-    localUser = userInfo().username
-  } catch {
-    localUser = process.env.USERNAME || process.env.USER || ''
+  const configPath = join(sshDir, 'config')
+  parseSshConfigFile(configPath, hostAlias, sshDir, new Set<string>(), state, {
+    localUser,
+    userOverride: overrides?.user,
+    finalPass: false
+  })
+  if (state.sawFinalMatch) {
+    parseSshConfigFile(configPath, hostAlias, sshDir, new Set<string>(), state, {
+      localUser,
+      userOverride: overrides?.user,
+      finalPass: true
+    })
   }
 
-  const hostName = state.hostName
-    ? state.hostName.replace(/%(.)/g, (match, token: string) => {
-        if (token === '%') return '%'
-        if (token === 'h') return hostAlias
-        return match
-      })
-    : hostAlias
+  const hostName = state.hostName ? expandHostNameValue(state.hostName, hostAlias) : hostAlias
   const port = overrides?.port ?? state.port ?? 22
   const remoteUser = overrides?.user ?? state.user ?? localUser
   const tokenContext: SshTokenContext = {
