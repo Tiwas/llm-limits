@@ -83,6 +83,7 @@ interface SshTokenContext {
 interface ResolvedSshHostConfig {
   hostAlias: string
   hostName: string
+  hostKeyAlias: string | null
   port: number
   user: string
   identityFiles: string[]
@@ -692,7 +693,7 @@ function evaluateSshMatchClause(
  * @param {string} hostAlias - Fixed SSH host alias to resolve.
  * @param {string} sshDir - Base `~/.ssh` directory.
  * @param {Set<string>} activeStack - Active include call stack used to reject circular includes.
- * @param {{ hostName?: string; port?: number; user?: string; identitiesOnly?: boolean; identityAgent?: string; proxyJump?: string; identityFiles: string[]; knownHostsFiles?: string[]; sawFinalMatch: boolean }} state - Accumulated OpenSSH options.
+ * @param {{ hostName?: string; hostKeyAlias?: string; port?: number; user?: string; identitiesOnly?: boolean; identityAgent?: string; proxyJump?: string; identityFiles: string[]; knownHostsFiles?: string[]; globalKnownHostsFiles?: string[]; sawFinalMatch: boolean }} state - Accumulated OpenSSH options.
  * @param {{ localUser: string; userOverride?: string; finalPass: boolean; inheritedMatch?: boolean }} options - Pass and user evaluation options.
  * @returns {void}
  *
@@ -705,10 +706,11 @@ function evaluateSshMatchClause(
 function parseSshConfigFile(
   filePath: string,
   hostAlias: string,
-  sshDir: string,
+  includeBaseDir: string,
   activeStack: Set<string>,
   state: {
     hostName?: string
+    hostKeyAlias?: string
     port?: number
     user?: string
     identitiesOnly?: boolean
@@ -716,6 +718,7 @@ function parseSshConfigFile(
     proxyJump?: string
     identityFiles: string[]
     knownHostsFiles?: string[]
+    globalKnownHostsFiles?: string[]
     sawFinalMatch: boolean
   },
   options: {
@@ -777,8 +780,8 @@ function parseSshConfigFile(
       switch (parsed.key) {
         case 'include': {
           for (const target of tokens) {
-            for (const includeFile of expandSshIncludePaths(target, sshDir)) {
-              parseSshConfigFile(includeFile, hostAlias, sshDir, activeStack, state, {
+            for (const includeFile of expandSshIncludePaths(target, includeBaseDir)) {
+              parseSshConfigFile(includeFile, hostAlias, includeBaseDir, activeStack, state, {
                 ...options,
                 inheritedMatch: activeBlockMatches
               })
@@ -788,6 +791,9 @@ function parseSshConfigFile(
         }
         case 'hostname':
           if (!state.hostName) state.hostName = tokens[0]
+          break
+        case 'hostkeyalias':
+          if (!state.hostKeyAlias) state.hostKeyAlias = tokens[0]
           break
         case 'user':
           if (!state.user) state.user = tokens[0]
@@ -824,6 +830,11 @@ function parseSshConfigFile(
             state.knownHostsFiles = tokens.filter((knownPath) => knownPath.toLowerCase() !== 'none')
           }
           break
+        case 'globalknownhostsfile':
+          if (state.globalKnownHostsFiles === undefined) {
+            state.globalKnownHostsFiles = tokens.filter((knownPath) => knownPath.toLowerCase() !== 'none')
+          }
+          break
         default:
           break
       }
@@ -852,6 +863,11 @@ function resolveSshHostConfig(
 ): ResolvedSshHostConfig {
   const homeDir = homedir()
   const sshDir = join(homeDir, '.ssh')
+  const systemSshDir =
+    process.platform === 'win32'
+      ? join(process.env.ProgramData || 'C:\\ProgramData', 'ssh')
+      : '/etc/ssh'
+
   let localUser = ''
   try {
     localUser = userInfo().username
@@ -861,6 +877,7 @@ function resolveSshHostConfig(
 
   const state: {
     hostName?: string
+    hostKeyAlias?: string
     port?: number
     user?: string
     identitiesOnly?: boolean
@@ -868,24 +885,31 @@ function resolveSshHostConfig(
     proxyJump?: string
     identityFiles: string[]
     knownHostsFiles?: string[]
+    globalKnownHostsFiles?: string[]
     sawFinalMatch: boolean
   } = {
     identityFiles: [],
     sawFinalMatch: false
   }
 
-  const configPath = join(sshDir, 'config')
-  parseSshConfigFile(configPath, hostAlias, sshDir, new Set<string>(), state, {
-    localUser,
-    userOverride: overrides?.user,
-    finalPass: false
-  })
-  if (state.sawFinalMatch) {
-    parseSshConfigFile(configPath, hostAlias, sshDir, new Set<string>(), state, {
+  const userConfigPath = join(sshDir, 'config')
+  const systemConfigPath = join(systemSshDir, 'ssh_config')
+  const runPass = (finalPass: boolean): void => {
+    parseSshConfigFile(userConfigPath, hostAlias, sshDir, new Set<string>(), state, {
       localUser,
       userOverride: overrides?.user,
-      finalPass: true
+      finalPass
     })
+    parseSshConfigFile(systemConfigPath, hostAlias, systemSshDir, new Set<string>(), state, {
+      localUser,
+      userOverride: overrides?.user,
+      finalPass
+    })
+  }
+
+  runPass(false)
+  if (state.sawFinalMatch) {
+    runPass(true)
   }
 
   const hostName = state.hostName ? expandHostNameValue(state.hostName, hostAlias) : hostAlias
@@ -914,10 +938,15 @@ function resolveSshHostConfig(
       ? expandedIdentityFiles
       : [...expandedIdentityFiles, ...defaultIdentityFiles]
 
-  const knownHostsFiles =
+  const userKnownHostsFiles =
     state.knownHostsFiles !== undefined
       ? state.knownHostsFiles.map((rawPath) => expandLocalSshPath(rawPath, sshDir, tokenContext))
       : [join(sshDir, 'known_hosts'), join(sshDir, 'known_hosts2')]
+  const globalKnownHostsFiles =
+    state.globalKnownHostsFiles !== undefined
+      ? state.globalKnownHostsFiles.map((rawPath) => expandLocalSshPath(rawPath, systemSshDir, tokenContext))
+      : [join(systemSshDir, 'ssh_known_hosts'), join(systemSshDir, 'ssh_known_hosts2')]
+  const knownHostsFiles = [...userKnownHostsFiles, ...globalKnownHostsFiles]
 
   let resolvedIdentityAgent: string | null = null
   if (state.identityAgent) {
@@ -932,6 +961,7 @@ function resolveSshHostConfig(
   return {
     hostAlias,
     hostName,
+    hostKeyAlias: state.hostKeyAlias ?? null,
     port,
     user: remoteUser,
     identityFiles: Array.from(new Set(identityFiles)),
@@ -1113,11 +1143,15 @@ function matchesKnownHostField(hostField: string, candidates: string[]): boolean
  *   - existsSync(), readFileSync(), matchesKnownHostField()
  */
 function loadKnownHostKeys(config: ResolvedSshHostConfig): KnownHostVerificationSet {
-  const hostNames = Array.from(new Set([config.hostName.toLowerCase(), config.hostAlias.toLowerCase()]))
+  const hostNames = config.hostKeyAlias
+    ? [config.hostKeyAlias.toLowerCase()]
+    : Array.from(new Set([config.hostName.toLowerCase(), config.hostAlias.toLowerCase()]))
   const candidates =
-    config.port === 22
-      ? [...hostNames, ...hostNames.map((name) => `[${name}]:22`)]
-      : hostNames.map((name) => `[${name}]:${config.port}`)
+    config.hostKeyAlias
+      ? hostNames
+      : config.port === 22
+        ? [...hostNames, ...hostNames.map((name) => `[${name}]:22`)]
+        : hostNames.map((name) => `[${name}]:${config.port}`)
 
   const allowedKeys: Buffer[] = []
   const revokedKeys: Buffer[] = []
