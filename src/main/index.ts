@@ -11,6 +11,7 @@ import { getClaudeWebUsage, getCodexUsage, triggerCodexPeriodWarmup, triggerCode
 import { getGcloudGeminiUsage } from './services/gcloud'
 import {
   beginDevserverCodexLogin,
+  closeDevserverCodexConnections,
   getDevserverCodexUsage,
   type CodexRemoteAccountId,
   type CodexRemoteLoginHandle
@@ -89,7 +90,6 @@ async function getLocalCodexUsage(debug: boolean): Promise<any | null> {
     try {
         const usage = await getCodexUsage(openaiKey || undefined)
         if (usage) return usage
-        if (!openaiKey) return { percent: 45, used: 450, limit: 1000 }
     } catch (error) {
         console.error('Error polling local Codex:', error)
     }
@@ -97,13 +97,25 @@ async function getLocalCodexUsage(debug: boolean): Promise<any | null> {
     return null
 }
 
-// Helper to fetch Organization ID using the captured cookie
+/**
+ * Fetches the Claude organization UUID using the explicitly captured session cookie.
+ * Prefers an organization with the `chat` capability so API-only orgs are skipped.
+ *
+ * @param {string} cookie - Captured Claude session cookie header (`sessionKey=...`).
+ * @returns {Promise<string | null>} Matching organization UUID or null on error.
+ *
+ * Called by:
+ *   - startClaudeLogin() - verifies login and stores the active organization ID
+ *
+ * Calls:
+ *   - net.request() - queries https://claude.ai/api/organizations without session cookie jar overrides
+ */
 async function fetchClaudeOrgId(cookie: string): Promise<string | null> {
     return new Promise((resolve) => {
         const request = net.request({
             method: 'GET',
             url: 'https://claude.ai/api/organizations',
-            useSessionCookies: true
+            useSessionCookies: false
         })
         
         request.setHeader('Cookie', cookie)
@@ -115,15 +127,33 @@ async function fetchClaudeOrgId(cookie: string): Promise<string | null> {
                 data += chunk.toString()
             })
             response.on('end', () => {
+                if (response.statusCode !== 200) {
+                    console.error(`Claude Org API Error: ${response.statusCode}`)
+                    resolve(null)
+                    return
+                }
                 try {
                     const json = JSON.parse(data)
-                    // Take the first organization (most users only have one personal org)
                     if (Array.isArray(json) && json.length > 0) {
-                        resolve(json[0].uuid)
-                    } else {
-                        console.error('No organizations found in response:', data)
-                        resolve(null)
+                        const chatOrg = json.find(
+                            (org: any) =>
+                                org &&
+                                typeof org.uuid === 'string' &&
+                                org.uuid.trim().length > 0 &&
+                                Array.isArray(org.capabilities) &&
+                                org.capabilities.includes('chat')
+                        )
+                        const fallbackOrg = json.find(
+                            (org: any) => org && typeof org.uuid === 'string' && org.uuid.trim().length > 0
+                        )
+                        const selected = chatOrg ?? fallbackOrg
+                        if (selected) {
+                            resolve(selected.uuid)
+                            return
+                        }
                     }
+                    console.error('No organizations found in Claude Org response')
+                    resolve(null)
                 } catch (e) {
                     console.error('Failed to parse Claude Org response:', e)
                     resolve(null)
@@ -214,8 +244,8 @@ async function pollUsage(generation = pollingGeneration): Promise<void> {
             sessionResetAt: null,
             periodResetAt: null
         }
-    } else {
-        // Try gcloud fallback
+    } else if (store.get('gcloudEnabled') === true) {
+        // Opt-in gcloud fallback
         try {
             const gcloudUsage = await getGcloudGeminiUsage()
             if (gcloudUsage) {
@@ -305,6 +335,19 @@ function snapWindowToPosition(position: SnapPosition) {
     store.set({ monitorX: targetX, monitorY: targetY })
 }
 
+/**
+ * Opens an interactive Claude login window, captures the `sessionKey` cookie,
+ * verifies the active organization ID, and cleans up the cookie listener on completion or close.
+ *
+ * @returns {void}
+ *
+ * Called by:
+ *   - ipcMain.handle('login-claude') in src/main/index.ts
+ *
+ * Calls:
+ *   - fetchClaudeOrgId() - resolves the user's Claude organization UUID
+ *   - startPolling() - triggers an immediate usage refresh after login
+ */
 function startClaudeLogin() {
     const loginWindow = new BrowserWindow({
         width: 1000,
@@ -315,31 +358,54 @@ function startClaudeLogin() {
         }
     })
 
-    loginWindow.loadURL('https://claude.ai/login')
+    let inFlight = false
+    let completed = false
 
-    // Listen for cookies
-    session.defaultSession.cookies.on('changed', async (event, cookie, cause, removed) => {
+    const cleanupListener = () => {
+        session.defaultSession.cookies.removeListener('changed', onCookieChanged)
+    }
+
+    const onCookieChanged = async (
+        _event: Electron.Event,
+        cookie: Electron.Cookie,
+        _cause: string,
+        removed: boolean
+    ) => {
+        if (completed || inFlight) return
         if (!removed && cookie.domain?.includes('claude.ai') && cookie.name === 'sessionKey') {
-            const sessionCookie = `${cookie.name}=${cookie.value}`
-            console.log('Captured Claude Session Key!')
-            
-            // Try to fetch Org ID immediately to verify
-            const orgId = await fetchClaudeOrgId(sessionCookie)
-            
-            if (orgId) {
-                console.log(`Found Organization ID: ${orgId}`)
-                store.set('anthropicWebCookie', sessionCookie)
-                store.set('anthropicOrgId', orgId)
-                store.set('anthropicMode', 'web')
-                
-                // Notify renderer
-                mainWindow?.webContents.send('login-success', 'anthropic')
-                
-                loginWindow.close()
-                startPolling() // Refresh usage immediately
+            inFlight = true
+            try {
+                const sessionCookie = `${cookie.name}=${cookie.value}`
+                console.log('Captured Claude Session Key!')
+
+                // Try to fetch Org ID immediately to verify
+                const orgId = await fetchClaudeOrgId(sessionCookie)
+
+                if (orgId && !completed) {
+                    completed = true
+                    cleanupListener()
+                    console.log('Verified Claude Organization ID.')
+                    store.set('anthropicWebCookie', sessionCookie)
+                    store.set('anthropicOrgId', orgId)
+                    store.set('anthropicMode', 'web')
+
+                    // Notify renderer
+                    mainWindow?.webContents.send('login-success', 'anthropic')
+
+                    if (!loginWindow.isDestroyed()) {
+                        loginWindow.close()
+                    }
+                    startPolling() // Refresh usage immediately
+                }
+            } finally {
+                inFlight = false
             }
         }
-    })
+    }
+
+    session.defaultSession.cookies.on('changed', onCookieChanged)
+    loginWindow.on('closed', cleanupListener)
+    loginWindow.loadURL('https://claude.ai/login')
 }
 
 /**
@@ -586,7 +652,11 @@ app.whenReady().then(() => {
   ipcMain.handle('save-settings', (_, settings) => {
       const updateFrequency = resolveUpdateFrequency(settings?.updateFrequency)
       const autoStart = Boolean(settings?.autoStart)
-      store.set({ ...settings, updateFrequency, autoStart, hasCompletedSetup: true })
+      const gcloudEnabled = Boolean(settings?.gcloudEnabled)
+      store.set({ ...settings, updateFrequency, autoStart, gcloudEnabled, hasCompletedSetup: true })
+      if (settings?.codexRemoteEnabled === false) {
+          closeDevserverCodexConnections()
+      }
       applyAutoStartSetting()
       startPolling() // Restart polling with new frequency/keys
       return true
@@ -622,7 +692,7 @@ app.whenReady().then(() => {
   ipcMain.handle('check-cli-paths', async () => {
       const check = async (cmd: string): Promise<boolean> => {
           try {
-              await execAsync(cmd, { timeout: 3000 })
+              await execAsync(cmd, { timeout: 3000, windowsHide: true })
               return true
           } catch {
               return false
@@ -665,4 +735,5 @@ app.on('before-quit', () => {
     void login.then((handle) => handle.cancel()).catch(() => {})
   }
   activeCodexLogins.clear()
+  closeDevserverCodexConnections()
 })

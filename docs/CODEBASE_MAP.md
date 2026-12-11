@@ -1,9 +1,9 @@
 # Codebase Map
 
 ## Dependencies
-- **Runtime:** `electron`, `react`, `react-dom`, `recharts`, `electron-store`, `lucide-react`, `framer-motion`, `clsx`, `tailwind-merge`, `date-fns`
-- **Dev:** `electron-vite`, `vite`, `typescript`, `tailwindcss`, `postcss`, `autoprefixer`
-- **System:** Windows OpenSSH client and the `devserver` SSH alias for remote Codex account status and login.
+- **Runtime:** `electron`, `react`, `react-dom`, `recharts`, `electron-store`, `lucide-react`, `framer-motion`, `clsx`, `tailwind-merge`, `date-fns`, `ssh2`
+- **Dev:** `electron-vite`, `vite`, `typescript`, `tailwindcss`, `postcss`, `autoprefixer`, `@types/ssh2`
+- **System:** Local `~/.ssh/config`, `~/.ssh/known_hosts`, and SSH key/agent for the `devserver` alias (accessed natively in-process via `ssh2`, with no `ssh.exe` subprocesses).
 
 ## Module Overview
 
@@ -11,10 +11,10 @@
 - **Purpose:** Electron main process. Handles window creation, system tray, and IPC communication.
 - **Key files:** `index.ts` (entry point), `store.ts` (persistence).
 - **Services:**
-  - `services/usage.ts` — Windows Claude/Codex usage and local Codex warmup.
-  - `services/codex_remote.ts` — isolated account A/B status and device-code login through the Codex app-server on `devserver`.
-  - `services/gcloud.ts` — Windows gcloud/Gemini usage fallback.
-- **Depends on:** Electron, `electron-store`, Node child processes, and the fixed `devserver` SSH alias.
+  - `services/usage.ts` — Windows Claude/Codex usage and local Codex warmup (`windowsHide: true`).
+  - `services/codex_remote.ts` — pooled native `ssh2` client for isolated account A/B status and device-code login through the Codex app-server on `devserver` (zero child processes).
+  - `services/gcloud.ts` — opt-in Windows gcloud/Gemini usage fallback (`gcloudEnabled`, `windowsHide: true`).
+- **Depends on:** Electron, `electron-store`, `ssh2`, and the fixed `devserver` SSH alias in `~/.ssh/config`.
 
 ### src/preload
 - **Purpose:** Preload scripts to expose safe APIs to the renderer.
