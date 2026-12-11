@@ -688,7 +688,7 @@ function evaluateSshMatchClause(
  * @param {string} sshDir - Base `~/.ssh` directory.
  * @param {Set<string>} visited - Active/visited files to guard against recursive includes.
  * @param {{ hostName?: string; port?: number; user?: string; identitiesOnly?: boolean; identityAgent?: string; proxyJump?: string; identityFiles: string[]; knownHostsFiles: string[]; sawFinalMatch: boolean }} state - Accumulated OpenSSH options.
- * @param {{ localUser: string; userOverride?: string; finalPass: boolean; inheritedMatch?: boolean }} options - Pass and user evaluation options.
+ * @param {{ localUser: string; userOverride?: string; finalPass: boolean; inheritedApply?: boolean; inheritedTraverse?: boolean }} options - Pass and user evaluation options.
  * @returns {void}
  *
  * Called by:
@@ -717,7 +717,8 @@ function parseSshConfigFile(
     localUser: string
     userOverride?: string
     finalPass: boolean
-    inheritedMatch?: boolean
+    inheritedApply?: boolean
+    inheritedTraverse?: boolean
   }
 ): void {
   const normalizedFile = resolve(filePath)
@@ -731,8 +732,8 @@ function parseSshConfigFile(
     return
   }
 
-  let activeBlockMatches = options.inheritedMatch ?? !options.finalPass
-  let beforeFirstSection = true
+  let blockApplies = options.inheritedApply ?? !options.finalPass
+  let blockTraversesInclude = options.inheritedTraverse ?? true
 
   for (const rawLine of contents.split(/\r?\n/)) {
     const parsed = parseSshConfigLine(rawLine)
@@ -742,13 +743,13 @@ function parseSshConfigFile(
     if (tokens.length === 0) continue
 
     if (parsed.key === 'host') {
-      beforeFirstSection = false
-      activeBlockMatches = options.finalPass ? false : matchesHostPatterns(hostAlias, tokens)
+      const hostMatched = matchesHostPatterns(hostAlias, tokens)
+      blockApplies = options.finalPass ? false : hostMatched
+      blockTraversesInclude = hostMatched
       continue
     }
 
     if (parsed.key === 'match') {
-      beforeFirstSection = false
       const currentHostName = state.hostName ? expandHostNameValue(state.hostName, hostAlias) : hostAlias
       const currentRemoteUser = options.userOverride ?? state.user ?? options.localUser
       const evaluation = evaluateSshMatchClause(tokens, {
@@ -761,25 +762,41 @@ function parseSshConfigFile(
       if (evaluation.sawFinal) {
         state.sawFinalMatch = true
       }
-      activeBlockMatches = evaluation.matched
+
+      if (options.finalPass && !evaluation.sawFinal) {
+        // Directives in non-final Match blocks already ran in pass 1, but matching blocks
+        // must still traverse Include directives so nested Match final blocks remain reachable.
+        const nonFinalEval = evaluateSshMatchClause(tokens, {
+          hostAlias,
+          hostName: currentHostName,
+          remoteUser: currentRemoteUser,
+          localUser: options.localUser,
+          finalPass: false
+        })
+        blockApplies = false
+        blockTraversesInclude = nonFinalEval.matched
+      } else {
+        blockApplies = evaluation.matched
+        blockTraversesInclude = evaluation.matched
+      }
       continue
     }
 
     if (parsed.key === 'include') {
-      const shouldTraverse = activeBlockMatches || (options.finalPass && beforeFirstSection)
-      if (!shouldTraverse) continue
+      if (!blockTraversesInclude) continue
       for (const target of tokens) {
         for (const includeFile of expandSshIncludePaths(target, sshDir)) {
           parseSshConfigFile(includeFile, hostAlias, sshDir, visited, state, {
             ...options,
-            inheritedMatch: activeBlockMatches
+            inheritedApply: blockApplies,
+            inheritedTraverse: blockTraversesInclude
           })
         }
       }
       continue
     }
 
-    if (!activeBlockMatches) continue
+    if (!blockApplies) continue
 
     switch (parsed.key) {
       case 'hostname':
