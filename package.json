@@ -18,6 +18,7 @@
     "productName": "LLM Limits",
     "compression": "maximum",
     "asar": true,
+    "npmRebuild": false,
     "electronLanguages": [
       "en-US"
     ],
