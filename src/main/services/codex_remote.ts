@@ -673,22 +673,20 @@ function evaluateSshMatchClause(
   if (!context.finalPass && sawFinal) {
     return { matched: false, sawFinal: true }
   }
-  if (context.finalPass && !sawFinal) {
-    return { matched: false, sawFinal }
-  }
 
   return { matched, sawFinal }
 }
 
 /**
  * Parses an OpenSSH config file (including wildcard `Include` files and `Match` blocks) into first-match host options.
+ * Uses an active call-stack set for include recursion protection so repeated non-cyclic includes re-evaluate in updated context.
  *
  * @param {string} filePath - Absolute path to the SSH config file.
  * @param {string} hostAlias - Fixed SSH host alias to resolve.
  * @param {string} sshDir - Base `~/.ssh` directory.
- * @param {Set<string>} visited - Active/visited files to guard against recursive includes.
+ * @param {Set<string>} activeStack - Active include call stack used to reject circular includes.
  * @param {{ hostName?: string; port?: number; user?: string; identitiesOnly?: boolean; identityAgent?: string; proxyJump?: string; identityFiles: string[]; knownHostsFiles: string[]; sawFinalMatch: boolean }} state - Accumulated OpenSSH options.
- * @param {{ localUser: string; userOverride?: string; finalPass: boolean; inheritedApply?: boolean; inheritedTraverse?: boolean }} options - Pass and user evaluation options.
+ * @param {{ localUser: string; userOverride?: string; finalPass: boolean; inheritedMatch?: boolean }} options - Pass and user evaluation options.
  * @returns {void}
  *
  * Called by:
@@ -701,7 +699,7 @@ function parseSshConfigFile(
   filePath: string,
   hostAlias: string,
   sshDir: string,
-  visited: Set<string>,
+  activeStack: Set<string>,
   state: {
     hostName?: string
     port?: number
@@ -717,131 +715,112 @@ function parseSshConfigFile(
     localUser: string
     userOverride?: string
     finalPass: boolean
-    inheritedApply?: boolean
-    inheritedTraverse?: boolean
+    inheritedMatch?: boolean
   }
 ): void {
   const normalizedFile = resolve(filePath)
-  if (visited.has(normalizedFile) || !existsSync(normalizedFile)) return
-  visited.add(normalizedFile)
+  if (activeStack.size >= 16 || activeStack.has(normalizedFile) || !existsSync(normalizedFile)) return
+  activeStack.add(normalizedFile)
 
-  let contents = ''
   try {
-    contents = readFileSync(normalizedFile, 'utf8')
-  } catch {
-    return
-  }
-
-  let blockApplies = options.inheritedApply ?? !options.finalPass
-  let blockTraversesInclude = options.inheritedTraverse ?? true
-
-  for (const rawLine of contents.split(/\r?\n/)) {
-    const parsed = parseSshConfigLine(rawLine)
-    if (!parsed) continue
-
-    const tokens = splitSshValueTokens(parsed.value)
-    if (tokens.length === 0) continue
-
-    if (parsed.key === 'host') {
-      const hostMatched = matchesHostPatterns(hostAlias, tokens)
-      blockApplies = options.finalPass ? false : hostMatched
-      blockTraversesInclude = hostMatched
-      continue
+    let contents = ''
+    try {
+      contents = readFileSync(normalizedFile, 'utf8')
+    } catch {
+      return
     }
 
-    if (parsed.key === 'match') {
-      const currentHostName = state.hostName ? expandHostNameValue(state.hostName, hostAlias) : hostAlias
-      const currentRemoteUser = options.userOverride ?? state.user ?? options.localUser
-      const evaluation = evaluateSshMatchClause(tokens, {
-        hostAlias,
-        hostName: currentHostName,
-        remoteUser: currentRemoteUser,
-        localUser: options.localUser,
-        finalPass: options.finalPass
-      })
-      if (evaluation.sawFinal) {
-        state.sawFinalMatch = true
+    let activeBlockMatches = options.inheritedMatch ?? true
+
+    for (const rawLine of contents.split(/\r?\n/)) {
+      const parsed = parseSshConfigLine(rawLine)
+      if (!parsed) continue
+
+      const tokens = splitSshValueTokens(parsed.value)
+      if (tokens.length === 0) continue
+
+      if (parsed.key === 'host') {
+        activeBlockMatches = matchesHostPatterns(hostAlias, tokens)
+        continue
       }
 
-      if (options.finalPass && !evaluation.sawFinal) {
-        // Directives in non-final Match blocks already ran in pass 1, but matching blocks
-        // must still traverse Include directives so nested Match final blocks remain reachable.
-        const nonFinalEval = evaluateSshMatchClause(tokens, {
+      if (parsed.key === 'match') {
+        const currentHostName = state.hostName ? expandHostNameValue(state.hostName, hostAlias) : hostAlias
+        const currentRemoteUser = options.userOverride ?? state.user ?? options.localUser
+        const evaluation = evaluateSshMatchClause(tokens, {
           hostAlias,
           hostName: currentHostName,
           remoteUser: currentRemoteUser,
           localUser: options.localUser,
-          finalPass: false
+          finalPass: options.finalPass
         })
-        blockApplies = false
-        blockTraversesInclude = nonFinalEval.matched
-      } else {
-        blockApplies = evaluation.matched
-        blockTraversesInclude = evaluation.matched
-      }
-      continue
-    }
-
-    if (parsed.key === 'include') {
-      if (!blockTraversesInclude) continue
-      for (const target of tokens) {
-        for (const includeFile of expandSshIncludePaths(target, sshDir)) {
-          parseSshConfigFile(includeFile, hostAlias, sshDir, visited, state, {
-            ...options,
-            inheritedApply: blockApplies,
-            inheritedTraverse: blockTraversesInclude
-          })
+        if (evaluation.sawFinal) {
+          state.sawFinalMatch = true
         }
+        activeBlockMatches = evaluation.matched
+        continue
       }
-      continue
-    }
 
-    if (!blockApplies) continue
+      if (!activeBlockMatches) continue
 
-    switch (parsed.key) {
-      case 'hostname':
-        if (!state.hostName) state.hostName = tokens[0]
-        break
-      case 'user':
-        if (!state.user) state.user = tokens[0]
-        break
-      case 'port': {
-        if (state.port === undefined) {
-          const parsedPort = Number.parseInt(tokens[0], 10)
-          if (Number.isInteger(parsedPort) && parsedPort >= 1 && parsedPort <= 65535) {
-            state.port = parsedPort
+      switch (parsed.key) {
+        case 'include': {
+          for (const target of tokens) {
+            for (const includeFile of expandSshIncludePaths(target, sshDir)) {
+              parseSshConfigFile(includeFile, hostAlias, sshDir, activeStack, state, {
+                ...options,
+                inheritedMatch: activeBlockMatches
+              })
+            }
           }
+          break
         }
-        break
-      }
-      case 'identitiesonly':
-        if (state.identitiesOnly === undefined) {
-          state.identitiesOnly = tokens[0].toLowerCase() === 'yes'
-        }
-        break
-      case 'identityagent':
-        if (state.identityAgent === undefined) {
-          state.identityAgent = tokens[0]
-        }
-        break
-      case 'proxyjump':
-        if (state.proxyJump === undefined) {
-          state.proxyJump = tokens[0]
-        }
-        break
-      case 'identityfile':
-        state.identityFiles.push(tokens[0])
-        break
-      case 'userknownhostsfile':
-        for (const knownPath of tokens) {
-          if (knownPath.toLowerCase() !== 'none') {
-            state.knownHostsFiles.push(knownPath)
+        case 'hostname':
+          if (!state.hostName) state.hostName = tokens[0]
+          break
+        case 'user':
+          if (!state.user) state.user = tokens[0]
+          break
+        case 'port': {
+          if (state.port === undefined) {
+            const parsedPort = Number.parseInt(tokens[0], 10)
+            if (Number.isInteger(parsedPort) && parsedPort >= 1 && parsedPort <= 65535) {
+              state.port = parsedPort
+            }
           }
+          break
         }
-        break
-      default:
-        break
+        case 'identitiesonly':
+          if (state.identitiesOnly === undefined) {
+            state.identitiesOnly = tokens[0].toLowerCase() === 'yes'
+          }
+          break
+        case 'identityagent':
+          if (state.identityAgent === undefined) {
+            state.identityAgent = tokens[0]
+          }
+          break
+        case 'proxyjump':
+          if (state.proxyJump === undefined) {
+            state.proxyJump = tokens[0]
+          }
+          break
+        case 'identityfile':
+          state.identityFiles.push(tokens[0])
+          break
+        case 'userknownhostsfile':
+          for (const knownPath of tokens) {
+            if (knownPath.toLowerCase() !== 'none') {
+              state.knownHostsFiles.push(knownPath)
+            }
+          }
+          break
+        default:
+          break
+      }
     }
+  } finally {
+    activeStack.delete(normalizedFile)
   }
 }
 
