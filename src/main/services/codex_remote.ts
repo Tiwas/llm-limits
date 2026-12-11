@@ -944,9 +944,7 @@ function resolveSshHostConfig(
   ]
   const identitiesOnly = state.identitiesOnly === true
   const identityFiles =
-    identitiesOnly && expandedIdentityFiles.length > 0
-      ? expandedIdentityFiles
-      : [...expandedIdentityFiles, ...defaultIdentityFiles]
+    expandedIdentityFiles.length > 0 ? expandedIdentityFiles : defaultIdentityFiles
 
   const userKnownHostsFiles =
     state.knownHostsFiles !== undefined
