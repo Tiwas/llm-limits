@@ -1,7 +1,7 @@
 import { createHmac, timingSafeEqual } from 'crypto'
-import { existsSync, readFileSync } from 'fs'
+import { existsSync, readdirSync, readFileSync, statSync } from 'fs'
 import { homedir, userInfo } from 'os'
-import { isAbsolute, join, resolve } from 'path'
+import { isAbsolute, join, parse as parsePath, resolve } from 'path'
 import {
   Client,
   utils as sshUtils,
@@ -453,12 +453,88 @@ function parseSshConfigLine(line: string): { key: string; value: string } | null
 }
 
 /**
- * Parses an OpenSSH config file (including non-glob `Include` files) into first-match host options.
+ * Expands an OpenSSH `Include` pattern (supporting `*` and `?` wildcards across path segments)
+ * into matching regular files sorted in lexical order.
+ *
+ * @param {string} rawPattern - Include path or glob pattern from an SSH config file.
+ * @param {string} sshDir - Base `~/.ssh` directory for relative include paths.
+ * @returns {string[]} Matching file paths in lexical order.
+ *
+ * Called by:
+ *   - parseSshConfigFile()
+ *
+ * Calls:
+ *   - expandLocalSshPath(), parsePath(), readdirSync(), statSync(), matchesWildcard()
+ */
+function expandSshIncludePaths(rawPattern: string, sshDir: string): string[] {
+  const expanded = expandLocalSshPath(rawPattern, sshDir)
+  if (!/[*?]/.test(expanded)) {
+    try {
+      return statSync(expanded).isFile() ? [expanded] : []
+    } catch {
+      return []
+    }
+  }
+
+  const parsed = parsePath(expanded)
+  const relativeRemainder = expanded.slice(parsed.root.length)
+  const segments = relativeRemainder.split(/[\\/]+/).filter(Boolean)
+  const caseInsensitive = process.platform === 'win32'
+
+  let candidates: string[] = [parsed.root]
+  for (const segment of segments) {
+    const nextCandidates: string[] = []
+    const hasWildcard = /[*?]/.test(segment)
+    const normalizedPattern = caseInsensitive ? segment.toLowerCase() : segment
+
+    for (const basePath of candidates) {
+      if (!hasWildcard) {
+        const directPath = join(basePath, segment)
+        if (existsSync(directPath)) {
+          nextCandidates.push(directPath)
+        }
+        continue
+      }
+
+      let entries: string[]
+      try {
+        entries = readdirSync(basePath)
+      } catch {
+        continue
+      }
+
+      entries.sort((left, right) => (left < right ? -1 : left > right ? 1 : 0))
+      for (const entry of entries) {
+        if (entry.startsWith('.') && !segment.startsWith('.')) continue
+        const candidateName = caseInsensitive ? entry.toLowerCase() : entry
+        if (matchesWildcard(candidateName, normalizedPattern)) {
+          nextCandidates.push(join(basePath, entry))
+        }
+      }
+    }
+
+    candidates = nextCandidates
+    if (candidates.length === 0) break
+  }
+
+  return candidates
+    .filter((candidate) => {
+      try {
+        return statSync(candidate).isFile()
+      } catch {
+        return false
+      }
+    })
+    .sort((left, right) => (left < right ? -1 : left > right ? 1 : 0))
+}
+
+/**
+ * Parses an OpenSSH config file (including wildcard `Include` files) into first-match host options.
  *
  * @param {string} filePath - Absolute path to the SSH config file.
  * @param {string} hostAlias - Fixed SSH host alias to resolve.
  * @param {string} sshDir - Base `~/.ssh` directory.
- * @param {Set<string>} visited - Visited files to guard against recursive includes.
+ * @param {Set<string>} visited - Active/visited files to guard against recursive includes.
  * @param {{ hostName?: string; port?: number; user?: string; identitiesOnly?: boolean; identityAgent?: string; identityFiles: string[]; knownHostsFiles: string[] }} state - Accumulated OpenSSH options.
  * @returns {void}
  *
@@ -466,7 +542,7 @@ function parseSshConfigLine(line: string): { key: string; value: string } | null
  *   - resolveSshHostConfig(), parseSshConfigFile() (recursively for Include)
  *
  * Calls:
- *   - existsSync(), readFileSync(), parseSshConfigLine(), splitSshValueTokens(), matchesHostPatterns(), expandLocalSshPath()
+ *   - existsSync(), readFileSync(), parseSshConfigLine(), splitSshValueTokens(), matchesHostPatterns(), expandSshIncludePaths()
  */
 function parseSshConfigFile(
   filePath: string,
@@ -517,8 +593,9 @@ function parseSshConfigFile(
     switch (parsed.key) {
       case 'include': {
         for (const target of tokens) {
-          if (/[*?]/.test(target)) continue
-          parseSshConfigFile(expandLocalSshPath(target, sshDir), hostAlias, sshDir, visited, state)
+          for (const includeFile of expandSshIncludePaths(target, sshDir)) {
+            parseSshConfigFile(includeFile, hostAlias, sshDir, visited, state)
+          }
         }
         break
       }
