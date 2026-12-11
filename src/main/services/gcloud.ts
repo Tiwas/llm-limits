@@ -10,6 +10,18 @@ interface UsageData {
     limit: number
 }
 
+/**
+ * Checks whether Gemini/Vertex AI services are enabled in the local gcloud CLI configuration.
+ * Runs with `windowsHide: true` so Windows never flashes a console window.
+ *
+ * @returns {Promise<UsageData | null>} Connected placeholder state when enabled, or null otherwise.
+ *
+ * Called by:
+ *   - pollUsage() in src/main/index.ts when `gcloudEnabled` is explicitly enabled and `geminiKey` is empty
+ *
+ * Calls:
+ *   - execAsync() - runs `gcloud services list` hidden
+ */
 export async function getGcloudGeminiUsage(): Promise<UsageData | null> {
     const debug = store.get('debugMode')
     
@@ -22,7 +34,8 @@ export async function getGcloudGeminiUsage(): Promise<UsageData | null> {
         
         // Search for either Gemini Code Assist or Vertex AI (Gemini API)
         const { stdout } = await execAsync('gcloud services list --enabled --filter="config.name:(cloudaicompanion.googleapis.com OR aiplatform.googleapis.com)" --format=json', {
-            timeout: 5000 
+            timeout: 5000,
+            windowsHide: true
         })
 
         if (!stdout || stdout.trim() === '[]') {

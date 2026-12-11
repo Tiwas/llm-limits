@@ -42,7 +42,7 @@ function App(): JSX.Element {
       b: null
   })
   const [settings, setSettings] = useState<any>({
-      openaiKey: '', codexRemoteEnabled: true, geminiKey: '', updateFrequency: 5,
+      openaiKey: '', codexRemoteEnabled: true, geminiKey: '', gcloudEnabled: false, updateFrequency: 5,
       anthropicMode: 'api', anthropicWebCookie: '', anthropicOrgId: '',
       monitorWidth: 300, monitorHeight: 150, timeFormat: '24h',
       dateFormat: 'dd.mm.yyyy', dateSeparator: '.', autoStart: false
@@ -54,7 +54,8 @@ function App(): JSX.Element {
       dateFormat: raw?.dateFormat === 'mm.dd.yyyy' ? 'mm.dd.yyyy' : 'dd.mm.yyyy',
       dateSeparator: raw?.dateSeparator === '/' ? '/' : '.',
       autoStart: Boolean(raw?.autoStart),
-      codexRemoteEnabled: raw?.codexRemoteEnabled !== false
+      codexRemoteEnabled: raw?.codexRemoteEnabled !== false,
+      gcloudEnabled: Boolean(raw?.gcloudEnabled)
   })
 
   useEffect(() => {
@@ -251,9 +252,8 @@ function App(): JSX.Element {
       const localCodexFallback = usageData.openai?.source === 'devserver'
         ? usageData.openai.localFallback
         : usageData.openai
-      const showLocalCodexFallback =
-        remoteCodexAccounts?.every((account: any) => account.status === 'unavailable') && localCodexFallback
-      const codexProviders = remoteCodexAccounts && !showLocalCodexFallback
+      
+      const codexProviders = remoteCodexAccounts
         ? remoteCodexAccounts.map((account: any) => ({
             key: `openai-${account.id}`,
             label: `Codex ${account.label}`,
@@ -445,7 +445,7 @@ function App(): JSX.Element {
             </button>
             <div className="flex flex-col items-center">
                 <h2 className="text-sm font-bold uppercase tracking-wider text-slate-700">Settings</h2>
-                <span className="text-[10px] text-slate-400 font-mono">v1.3.2 (Stable)</span>
+                <span className="text-[10px] text-slate-400 font-mono">v1.4.0 (Stable)</span>
             </div>
              <button onClick={handleClose} className="p-2 hover:bg-red-200 rounded-full text-slate-600 hover:text-red-700 transition-colors" title="Close App">
                 <X size={18} />
@@ -543,7 +543,18 @@ function App(): JSX.Element {
                 <input type="password" value={settings.openaiKey} onChange={(e) => setSettings({...settings, openaiKey: e.target.value})} className="w-full bg-white border border-slate-300 rounded-lg px-3 py-2.5 text-sm text-slate-900 focus:outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-200 placeholder-slate-400 shadow-sm transition-all" placeholder="Optional sk-..." />
             </div>
             <div className="space-y-1.5">
-                <label className="text-xs font-bold text-slate-600 uppercase tracking-wide block ml-1">Gemini API Key</label>
+                <div className="flex items-center justify-between">
+                    <label className="text-xs font-bold text-slate-600 uppercase tracking-wide block ml-1">Gemini API Key</label>
+                    <label className="flex items-center gap-2 text-[10px] font-bold uppercase tracking-wide text-slate-600">
+                        <input
+                          type="checkbox"
+                          checked={Boolean(settings.gcloudEnabled)}
+                          onChange={(event) => setSettings({ ...settings, gcloudEnabled: event.target.checked })}
+                          className="h-4 w-4 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
+                        />
+                        gcloud fallback
+                    </label>
+                </div>
                 <input type="password" value={settings.geminiKey} onChange={(e) => setSettings({...settings, geminiKey: e.target.value})} className="w-full bg-white border border-slate-300 rounded-lg px-3 py-2.5 text-sm text-slate-900 focus:outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-200 placeholder-slate-400 shadow-sm transition-all" placeholder="AIza..." />
             </div>
             <div className="space-y-1.5">

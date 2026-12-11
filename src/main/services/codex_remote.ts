@@ -1,4 +1,14 @@
-import { spawn, type ChildProcessWithoutNullStreams } from 'child_process'
+import { createHmac, timingSafeEqual } from 'crypto'
+import { existsSync, readFileSync } from 'fs'
+import { homedir, userInfo } from 'os'
+import { isAbsolute, join, resolve } from 'path'
+import {
+  Client,
+  utils as sshUtils,
+  type ClientChannel,
+  type ConnectConfig,
+  type ServerHostKeyAlgorithm
+} from 'ssh2'
 
 export type CodexRemoteAccountId = 'a' | 'b'
 export type CodexRemoteAccountStatus = 'connected' | 'authentication-required' | 'unavailable'
@@ -50,6 +60,23 @@ interface RemoteProfile {
   id: CodexRemoteAccountId
   label: string
   codexHome: string
+}
+
+interface ResolvedSshHostConfig {
+  hostAlias: string
+  hostName: string
+  port: number
+  user: string
+  identityFiles: string[]
+  identitiesOnly: boolean
+  identityAgent: string | null
+  knownHostsFiles: string[]
+}
+
+interface KnownHostVerificationSet {
+  allowedKeys: Buffer[]
+  revokedKeys: Buffer[]
+  keyTypes: string[]
 }
 
 interface JsonRpcMessage {
@@ -120,8 +147,12 @@ class CodexRpcRequestError extends Error {
 
 const REMOTE_HOST = 'devserver'
 const REMOTE_CODEX_BINARY = '$HOME/.codex/packages/standalone/current/bin/codex'
+const SSH_CONNECT_TIMEOUT_MS = 5_000
+const SSH_KEEPALIVE_INTERVAL_MS = 30_000
+const SSH_KEEPALIVE_COUNT_MAX = 3
 const RPC_TIMEOUT_MS = 12_000
 const LOGIN_TIMEOUT_MS = 15 * 60 * 1000
+const WINDOWS_SSH_AGENT_PIPE = '\\\\.\\pipe\\openssh-ssh-agent'
 
 const REMOTE_PROFILES: Record<CodexRemoteAccountId, RemoteProfile> = {
   a: { id: 'a', label: 'A', codexHome: '$HOME/.codex-account-a' },
@@ -133,6 +164,12 @@ const REMOTE_PROFILES: Record<CodexRemoteAccountId, RemoteProfile> = {
  *
  * @param {unknown} error - Error value from SSH or the Codex app-server.
  * @returns {string} Sanitized single-line error text.
+ *
+ * Called by:
+ *   - isAuthenticationError(), readRemoteAccount(), CodexRpcSession, beginDevserverCodexLogin()
+ *
+ * Calls:
+ *   - None
  */
 function sanitizeErrorMessage(error: unknown): string {
   const raw = error instanceof Error ? error.message : String(error || 'Unknown error')
@@ -144,6 +181,12 @@ function sanitizeErrorMessage(error: unknown): string {
  *
  * @param {unknown} error - Error returned by the remote account request.
  * @returns {boolean} True when reauthentication is the appropriate user action.
+ *
+ * Called by:
+ *   - readRemoteAccount()
+ *
+ * Calls:
+ *   - sanitizeErrorMessage()
  */
 function isAuthenticationError(error: unknown): boolean {
   if (!(error instanceof CodexRpcRequestError)) return false
@@ -157,6 +200,12 @@ function isAuthenticationError(error: unknown): boolean {
  *
  * @param {unknown} value - Raw percentage from the app-server response.
  * @returns {number} A finite percentage between zero and one hundred.
+ *
+ * Called by:
+ *   - readRemoteAccount()
+ *
+ * Calls:
+ *   - None
  */
 function clampPercent(value: unknown): number {
   const parsed = Number(value)
@@ -169,6 +218,12 @@ function clampPercent(value: unknown): number {
  *
  * @param {unknown} value - Timestamp expressed in seconds.
  * @returns {string | null} ISO timestamp or null when unavailable.
+ *
+ * Called by:
+ *   - readRemoteAccount()
+ *
+ * Calls:
+ *   - None
  */
 function normalizeResetAt(value: unknown): string | null {
   const seconds = Number(value)
@@ -177,11 +232,507 @@ function normalizeResetAt(value: unknown): string | null {
 }
 
 /**
+ * Expands leading `~` and OpenSSH path tokens into a local filesystem path.
+ *
+ * @param {string} rawPath - Path string from `~/.ssh/config`.
+ * @param {string} sshDir - Base `~/.ssh` directory for relative paths.
+ * @returns {string} Resolved absolute path on the local host.
+ *
+ * Called by:
+ *   - parseSshConfigFile(), resolveSshHostConfig()
+ *
+ * Calls:
+ *   - homedir(), resolve(), isAbsolute()
+ */
+function expandLocalSshPath(rawPath: string, sshDir: string): string {
+  const trimmed = rawPath.trim().replace(/^"(.*)"$/, '$1')
+  if (trimmed === '~') return homedir()
+  if (trimmed.startsWith('~/') || trimmed.startsWith('~\\')) {
+    return join(homedir(), trimmed.slice(2))
+  }
+  return isAbsolute(trimmed) ? trimmed : resolve(sshDir, trimmed)
+}
+
+/**
+ * Tests a candidate host string against an OpenSSH glob pattern (`*` and `?`).
+ *
+ * @param {string} candidate - Lowercase host name or `[host]:port` string.
+ * @param {string} pattern - Lowercase OpenSSH pattern without leading `!`.
+ * @returns {boolean} True when the candidate matches the wildcard pattern.
+ *
+ * Called by:
+ *   - matchesHostPatterns(), matchesKnownHostField()
+ *
+ * Calls:
+ *   - None
+ */
+function matchesWildcard(candidate: string, pattern: string): boolean {
+  const escaped = pattern.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.')
+  return new RegExp(`^${escaped}$`).test(candidate)
+}
+
+/**
+ * Evaluates an OpenSSH pattern list supporting positive and `!`-negated patterns.
+ *
+ * @param {string} candidate - Host alias or address to test.
+ * @param {string[]} patterns - Pattern tokens from `Host` or `known_hosts`.
+ * @returns {boolean} True when at least one positive pattern matches and no negated pattern matches.
+ *
+ * Called by:
+ *   - parseSshConfigFile(), matchesKnownHostField()
+ *
+ * Calls:
+ *   - matchesWildcard()
+ */
+function matchesHostPatterns(candidate: string, patterns: string[]): boolean {
+  const normalizedCandidate = candidate.toLowerCase()
+  let matched = false
+
+  for (const rawPattern of patterns) {
+    const pattern = rawPattern.trim().toLowerCase()
+    if (!pattern) continue
+    if (pattern.startsWith('!')) {
+      if (matchesWildcard(normalizedCandidate, pattern.slice(1))) return false
+      continue
+    }
+    if (matchesWildcard(normalizedCandidate, pattern)) {
+      matched = true
+    }
+  }
+
+  return matched
+}
+
+/**
+ * Splits an OpenSSH config line into a directive key and its unquoted value string.
+ *
+ * @param {string} line - Raw line from an SSH config file.
+ * @returns {{ key: string; value: string } | null} Parsed key/value or null for comments/blank lines.
+ *
+ * Called by:
+ *   - parseSshConfigFile()
+ *
+ * Calls:
+ *   - None
+ */
+function parseSshConfigLine(line: string): { key: string; value: string } | null {
+  const trimmed = line.trim()
+  if (!trimmed || trimmed.startsWith('#')) return null
+
+  const match = /^([A-Za-z][A-Za-z0-9]*)(?:\s*=\s*|\s+)(.+)$/.exec(trimmed)
+  if (!match) return null
+
+  return {
+    key: match[1].toLowerCase(),
+    value: match[2].trim().replace(/^"(.*)"$/, '$1')
+  }
+}
+
+/**
+ * Parses an OpenSSH config file (including non-glob `Include` files) into first-match host options.
+ *
+ * @param {string} filePath - Absolute path to the SSH config file.
+ * @param {string} hostAlias - Fixed SSH host alias to resolve.
+ * @param {string} sshDir - Base `~/.ssh` directory.
+ * @param {Set<string>} visited - Visited files to guard against recursive includes.
+ * @param {{ hostName?: string; port?: number; user?: string; identitiesOnly?: boolean; identityAgent?: string; identityFiles: string[]; knownHostsFiles: string[] }} state - Accumulated OpenSSH options.
+ * @returns {void}
+ *
+ * Called by:
+ *   - resolveSshHostConfig(), parseSshConfigFile() (recursively for Include)
+ *
+ * Calls:
+ *   - existsSync(), readFileSync(), parseSshConfigLine(), matchesHostPatterns(), expandLocalSshPath()
+ */
+function parseSshConfigFile(
+  filePath: string,
+  hostAlias: string,
+  sshDir: string,
+  visited: Set<string>,
+  state: {
+    hostName?: string
+    port?: number
+    user?: string
+    identitiesOnly?: boolean
+    identityAgent?: string
+    identityFiles: string[]
+    knownHostsFiles: string[]
+  }
+): void {
+  const normalizedFile = resolve(filePath)
+  if (visited.has(normalizedFile) || !existsSync(normalizedFile)) return
+  visited.add(normalizedFile)
+
+  let contents = ''
+  try {
+    contents = readFileSync(normalizedFile, 'utf8')
+  } catch {
+    return
+  }
+
+  let activeBlockMatches = true
+  for (const rawLine of contents.split(/\r?\n/)) {
+    const parsed = parseSshConfigLine(rawLine)
+    if (!parsed) continue
+
+    if (parsed.key === 'host') {
+      const patterns = parsed.value.split(/\s+/).filter(Boolean)
+      activeBlockMatches = matchesHostPatterns(hostAlias, patterns)
+      continue
+    }
+
+    if (parsed.key === 'match') {
+      activeBlockMatches = false
+      continue
+    }
+
+    if (!activeBlockMatches) continue
+
+    switch (parsed.key) {
+      case 'include': {
+        for (const target of parsed.value.split(/\s+/).filter(Boolean)) {
+          if (/[*?]/.test(target)) continue
+          parseSshConfigFile(expandLocalSshPath(target, sshDir), hostAlias, sshDir, visited, state)
+        }
+        break
+      }
+      case 'hostname':
+        if (!state.hostName) state.hostName = parsed.value
+        break
+      case 'user':
+        if (!state.user) state.user = parsed.value
+        break
+      case 'port': {
+        if (state.port === undefined) {
+          const parsedPort = Number.parseInt(parsed.value, 10)
+          if (Number.isInteger(parsedPort) && parsedPort >= 1 && parsedPort <= 65535) {
+            state.port = parsedPort
+          }
+        }
+        break
+      }
+      case 'identitiesonly':
+        if (state.identitiesOnly === undefined) {
+          state.identitiesOnly = parsed.value.toLowerCase() === 'yes'
+        }
+        break
+      case 'identityagent':
+        if (state.identityAgent === undefined) {
+          state.identityAgent = parsed.value
+        }
+        break
+      case 'identityfile':
+        state.identityFiles.push(expandLocalSshPath(parsed.value, sshDir))
+        break
+      case 'userknownhostsfile':
+        for (const knownPath of parsed.value.split(/\s+/).filter(Boolean)) {
+          if (knownPath.toLowerCase() !== 'none') {
+            state.knownHostsFiles.push(expandLocalSshPath(knownPath, sshDir))
+          }
+        }
+        break
+      default:
+        break
+    }
+  }
+}
+
+/**
+ * Resolves connection parameters for the fixed SSH host alias from `~/.ssh/config`.
+ *
+ * @param {string} hostAlias - Fixed SSH alias such as `devserver`.
+ * @returns {ResolvedSshHostConfig} Effective host, port, user, keys, and known_hosts paths.
+ *
+ * Called by:
+ *   - DevserverSshPool.createConnectConfig()
+ *
+ * Calls:
+ *   - homedir(), userInfo(), parseSshConfigFile()
+ */
+function resolveSshHostConfig(hostAlias: string): ResolvedSshHostConfig {
+  const sshDir = join(homedir(), '.ssh')
+  const state: {
+    hostName?: string
+    port?: number
+    user?: string
+    identitiesOnly?: boolean
+    identityAgent?: string
+    identityFiles: string[]
+    knownHostsFiles: string[]
+  } = {
+    identityFiles: [],
+    knownHostsFiles: []
+  }
+
+  parseSshConfigFile(join(sshDir, 'config'), hostAlias, sshDir, new Set<string>(), state)
+
+  const defaultIdentityFiles = [
+    join(sshDir, 'id_ed25519'),
+    join(sshDir, 'id_ecdsa'),
+    join(sshDir, 'id_rsa')
+  ]
+  const identitiesOnly = state.identitiesOnly === true
+  const identityFiles =
+    identitiesOnly && state.identityFiles.length > 0
+      ? state.identityFiles
+      : [...state.identityFiles, ...defaultIdentityFiles]
+
+  const knownHostsFiles =
+    state.knownHostsFiles.length > 0
+      ? state.knownHostsFiles
+      : [join(sshDir, 'known_hosts'), join(sshDir, 'known_hosts2')]
+
+  let defaultUsername = ''
+  try {
+    defaultUsername = userInfo().username
+  } catch {
+    defaultUsername = process.env.USERNAME || process.env.USER || ''
+  }
+
+  return {
+    hostAlias,
+    hostName: state.hostName || hostAlias,
+    port: state.port ?? 22,
+    user: state.user || defaultUsername,
+    identityFiles: Array.from(new Set(identityFiles)),
+    identitiesOnly,
+    identityAgent: state.identityAgent ?? null,
+    knownHostsFiles: Array.from(new Set(knownHostsFiles))
+  }
+}
+
+/**
+ * Checks whether an OpenSSH `known_hosts` host field matches any candidate host identifier.
+ * Supports plain names, `[host]:port`, wildcard lists, and hashed `|1|<salt>|<hash>` entries.
+ *
+ * @param {string} hostField - Hostnames field from a `known_hosts` line.
+ * @param {string[]} candidates - Normalized host identifiers for the current connection.
+ * @returns {boolean} True when the line applies to the target host.
+ *
+ * Called by:
+ *   - loadKnownHostKeys()
+ *
+ * Calls:
+ *   - createHmac(), timingSafeEqual(), matchesHostPatterns()
+ */
+function matchesKnownHostField(hostField: string, candidates: string[]): boolean {
+  if (hostField.startsWith('|1|')) {
+    const parts = hostField.split('|')
+    if (parts.length !== 4) return false
+    const salt = Buffer.from(parts[2], 'base64')
+    const expectedHash = Buffer.from(parts[3], 'base64')
+    if (salt.length === 0 || expectedHash.length === 0) return false
+
+    return candidates.some((candidate) => {
+      const digest = createHmac('sha1', salt).update(candidate).digest()
+      return digest.length === expectedHash.length && timingSafeEqual(digest, expectedHash)
+    })
+  }
+
+  const patterns = hostField.split(',').filter(Boolean)
+  return candidates.some((candidate) => matchesHostPatterns(candidate, patterns))
+}
+
+/**
+ * Loads matching allowed and revoked SSH host keys for a target host from `known_hosts` files.
+ *
+ * @param {ResolvedSshHostConfig} config - Resolved SSH host configuration.
+ * @returns {KnownHostVerificationSet} Allowed keys, revoked keys, and known key types.
+ *
+ * Called by:
+ *   - DevserverSshPool.createConnectConfig()
+ *
+ * Calls:
+ *   - existsSync(), readFileSync(), matchesKnownHostField()
+ */
+function loadKnownHostKeys(config: ResolvedSshHostConfig): KnownHostVerificationSet {
+  const hostNames = Array.from(new Set([config.hostName.toLowerCase(), config.hostAlias.toLowerCase()]))
+  const candidates =
+    config.port === 22
+      ? [...hostNames, ...hostNames.map((name) => `[${name}]:22`)]
+      : hostNames.map((name) => `[${name}]:${config.port}`)
+
+  const allowedKeys: Buffer[] = []
+  const revokedKeys: Buffer[] = []
+  const keyTypes = new Set<string>()
+
+  for (const filePath of config.knownHostsFiles) {
+    if (!existsSync(filePath)) continue
+    let contents = ''
+    try {
+      contents = readFileSync(filePath, 'utf8')
+    } catch {
+      continue
+    }
+
+    for (const rawLine of contents.split(/\r?\n/)) {
+      const line = rawLine.trim()
+      if (!line || line.startsWith('#')) continue
+
+      const tokens = line.split(/\s+/)
+      let marker: string | null = null
+      let offset = 0
+      if (tokens[0]?.startsWith('@')) {
+        marker = tokens[0].toLowerCase()
+        offset = 1
+      }
+
+      const hostField = tokens[offset]
+      const keyType = tokens[offset + 1]
+      const keyBase64 = tokens[offset + 2]
+      if (!hostField || !keyType || !keyBase64) continue
+      if (marker === '@cert-authority') continue
+      if (!matchesKnownHostField(hostField, candidates)) continue
+
+      const keyBlob = Buffer.from(keyBase64, 'base64')
+      if (keyBlob.length === 0) continue
+
+      if (marker === '@revoked') {
+        revokedKeys.push(keyBlob)
+        continue
+      }
+
+      allowedKeys.push(keyBlob)
+      keyTypes.add(keyType)
+    }
+  }
+
+  return {
+    allowedKeys,
+    revokedKeys,
+    keyTypes: Array.from(keyTypes)
+  }
+}
+
+/**
+ * Verifies a server host key against the preloaded `known_hosts` key set in constant time.
+ *
+ * @param {Buffer} serverKey - Raw SSH public key blob sent during handshake.
+ * @param {KnownHostVerificationSet} knownKeys - Allowed and revoked keys for this host.
+ * @returns {boolean} True only when the server key is explicitly known and not revoked.
+ *
+ * Called by:
+ *   - DevserverSshPool.createConnectConfig()
+ *
+ * Calls:
+ *   - timingSafeEqual()
+ */
+function verifyKnownHostKey(serverKey: Buffer, knownKeys: KnownHostVerificationSet): boolean {
+  const matches = (candidate: Buffer): boolean =>
+    candidate.length === serverKey.length && timingSafeEqual(candidate, serverKey)
+
+  if (knownKeys.revokedKeys.some(matches)) return false
+  return knownKeys.allowedKeys.some(matches)
+}
+
+/**
+ * Expands `known_hosts` key types into `ssh2` `serverHostKey` algorithm names in preferred order.
+ *
+ * @param {string[]} knownKeyTypes - Key types found for the host in `known_hosts`.
+ * @returns {ServerHostKeyAlgorithm[] | undefined} Ordered serverHostKey algorithm list or undefined for ssh2 defaults.
+ *
+ * Called by:
+ *   - DevserverSshPool.createConnectConfig()
+ *
+ * Calls:
+ *   - None
+ */
+function buildServerHostKeyAlgorithms(knownKeyTypes: string[]): ServerHostKeyAlgorithm[] | undefined {
+  if (knownKeyTypes.length === 0) return undefined
+
+  const supportedOrder: ServerHostKeyAlgorithm[] = [
+    'ssh-ed25519',
+    'ecdsa-sha2-nistp256',
+    'ecdsa-sha2-nistp384',
+    'ecdsa-sha2-nistp521',
+    'rsa-sha2-512',
+    'rsa-sha2-256',
+    'ssh-rsa'
+  ]
+  const expanded = new Set<string>()
+  for (const keyType of knownKeyTypes) {
+    if (keyType === 'ssh-rsa') {
+      expanded.add('rsa-sha2-512')
+      expanded.add('rsa-sha2-256')
+      expanded.add('ssh-rsa')
+    } else {
+      expanded.add(keyType)
+    }
+  }
+
+  const ordered = supportedOrder.filter((algorithm) => expanded.has(algorithm))
+  return ordered.length > 0 ? ordered : undefined
+}
+
+/**
+ * Loads the first usable unencrypted private key and optional SSH agent path for authentication.
+ *
+ * @param {ResolvedSshHostConfig} config - Resolved SSH host configuration.
+ * @returns {{ privateKey?: Buffer; agent?: string }} Non-interactive authentication fields for `ssh2`.
+ *
+ * Called by:
+ *   - DevserverSshPool.createConnectConfig()
+ *
+ * Calls:
+ *   - existsSync(), readFileSync(), sshUtils.parseKey()
+ */
+function resolveSshAuthOptions(config: ResolvedSshHostConfig): { privateKey?: Buffer; agent?: string } {
+  let privateKey: Buffer | undefined
+  let sawEncryptedKey = false
+
+  for (const keyPath of config.identityFiles) {
+    if (!existsSync(keyPath)) continue
+    try {
+      const rawKey = readFileSync(keyPath)
+      const parsed = sshUtils.parseKey(rawKey)
+      if (parsed instanceof Error) {
+        if (/encrypted|passphrase/i.test(parsed.message)) {
+          sawEncryptedKey = true
+        }
+        continue
+      }
+      privateKey = rawKey
+      break
+    } catch {
+      continue
+    }
+  }
+
+  let agent: string | undefined
+  const agentDisabled = config.identityAgent?.toLowerCase() === 'none'
+  if (!agentDisabled && (!privateKey || sawEncryptedKey)) {
+    if (config.identityAgent && config.identityAgent.toLowerCase() !== 'ssh_auth_sock') {
+      agent = config.identityAgent
+    } else if (process.env.SSH_AUTH_SOCK) {
+      agent = process.env.SSH_AUTH_SOCK
+    } else if (process.platform === 'win32') {
+      agent = WINDOWS_SSH_AGENT_PIPE
+    }
+  }
+
+  if (!privateKey && !agent) {
+    throw new Error(
+      sawEncryptedKey
+        ? `SSH key for ${config.hostAlias} requires a passphrase or running ssh-agent`
+        : `No readable SSH identity key found for ${config.hostAlias}`
+    )
+  }
+
+  return { privateKey, agent }
+}
+
+/**
  * Selects the primary Codex quota snapshot from a multi-limit response.
  *
  * @param {RateLimitsReadResult['rateLimitsByLimitId']} limits - Limits keyed by backend limit ID.
  * @param {RateLimitSnapshot | null | undefined} fallback - Backward-compatible single snapshot.
  * @returns {RateLimitSnapshot | null} Main Codex snapshot when present.
+ *
+ * Called by:
+ *   - readRemoteAccount()
+ *
+ * Calls:
+ *   - None
  */
 function selectCodexSnapshot(
   limits: RateLimitsReadResult['rateLimitsByLimitId'],
@@ -198,6 +749,12 @@ function selectCodexSnapshot(
  *
  * @param {RateLimitSnapshot} snapshot - Main Codex rate-limit snapshot.
  * @returns {{ session: RateLimitWindow; period: RateLimitWindow } | null} Display windows.
+ *
+ * Called by:
+ *   - readRemoteAccount()
+ *
+ * Calls:
+ *   - None
  */
 function selectDisplayWindows(
   snapshot: RateLimitSnapshot
@@ -217,6 +774,12 @@ function selectDisplayWindows(
  * @param {CodexRemoteAccountStatus} status - Failure category for the UI.
  * @param {string} error - User-facing failure detail.
  * @returns {CodexRemoteAccountUsage} Normalized account result.
+ *
+ * Called by:
+ *   - readRemoteAccount()
+ *
+ * Calls:
+ *   - None
  */
 function createFailureResult(
   profile: RemoteProfile,
@@ -243,12 +806,280 @@ function createFailureResult(
 }
 
 /**
- * Maintains one newline-delimited JSON-RPC session through the Windows SSH client.
+ * Manages one pooled, persistent native Node.js SSH connection to `devserver`.
+ * Multiplexes isolated `codex app-server` exec channels without spawning OS processes.
+ */
+class DevserverSshPool {
+  private client: Client | null = null
+  private ready = false
+  private connecting: Promise<Client> | null = null
+  private connectionEpoch = 0
+
+  /**
+   * Opens an SSH exec channel on the pooled connection, reconnecting once if a cached socket went stale.
+   *
+   * @param {string} command - Fixed remote command string to execute.
+   * @returns {Promise<ClientChannel>} Connected SSH exec channel.
+   *
+   * Called by:
+   *   - CodexRpcSession.launch()
+   *
+   * Calls:
+   *   - acquireClient(), execOnClient(), evictClient()
+   */
+  async openExecChannel(command: string): Promise<ClientChannel> {
+    const hadReadyClient = Boolean(this.client && this.ready)
+    const client = await this.acquireClient()
+
+    try {
+      return await this.execOnClient(client, command)
+    } catch (error) {
+      if (!hadReadyClient) throw error
+      this.evictClient(client)
+      const freshClient = await this.acquireClient()
+      return this.execOnClient(freshClient, command)
+    }
+  }
+
+  /**
+   * Closes the pooled SSH connection cleanly.
+   *
+   * @returns {void}
+   *
+   * Called by:
+   *   - closeDevserverCodexConnections()
+   *
+   * Calls:
+   *   - evictClient()
+   */
+  close(): void {
+    this.connectionEpoch += 1
+    this.connecting = null
+    if (this.client) {
+      this.evictClient(this.client)
+    }
+  }
+
+  /**
+   * Returns the ready pooled SSH client or establishes a single shared connection.
+   *
+   * @returns {Promise<Client>} Ready ssh2 Client instance.
+   *
+   * Called by:
+   *   - openExecChannel()
+   *
+   * Calls:
+   *   - connectNewClient()
+   */
+  private acquireClient(): Promise<Client> {
+    if (this.client && this.ready) {
+      return Promise.resolve(this.client)
+    }
+    if (this.connecting) {
+      return this.connecting
+    }
+
+    const promise = this.connectNewClient().finally(() => {
+      if (this.connecting === promise) {
+        this.connecting = null
+      }
+    })
+    this.connecting = promise
+    return promise
+  }
+
+  /**
+   * Builds a verified `ssh2` ConnectConfig from `~/.ssh/config` and `~/.ssh/known_hosts`.
+   *
+   * @returns {ConnectConfig} Verified connection configuration for `REMOTE_HOST`.
+   *
+   * Called by:
+   *   - connectNewClient()
+   *
+   * Calls:
+   *   - resolveSshHostConfig(), loadKnownHostKeys(), resolveSshAuthOptions(), buildServerHostKeyAlgorithms(), verifyKnownHostKey()
+   */
+  private createConnectConfig(): ConnectConfig {
+    const resolved = resolveSshHostConfig(REMOTE_HOST)
+    const knownKeys = loadKnownHostKeys(resolved)
+    if (knownKeys.allowedKeys.length === 0) {
+      throw new Error(`No trusted SSH host key found in known_hosts for ${resolved.hostAlias} (${resolved.hostName})`)
+    }
+
+    const auth = resolveSshAuthOptions(resolved)
+    const serverHostKey = buildServerHostKeyAlgorithms(knownKeys.keyTypes)
+
+    return {
+      host: resolved.hostName,
+      port: resolved.port,
+      username: resolved.user,
+      privateKey: auth.privateKey,
+      agent: auth.agent,
+      readyTimeout: SSH_CONNECT_TIMEOUT_MS,
+      keepaliveInterval: SSH_KEEPALIVE_INTERVAL_MS,
+      keepaliveCountMax: SSH_KEEPALIVE_COUNT_MAX,
+      hostVerifier: (key: Buffer) => verifyKnownHostKey(key, knownKeys),
+      ...(serverHostKey ? { algorithms: { serverHostKey } } : {})
+    }
+  }
+
+  /**
+   * Establishes a new `ssh2` connection and wires lifecycle handlers to clear stale state.
+   *
+   * @returns {Promise<Client>} Resolves once SSH authentication and handshake succeed.
+   *
+   * Called by:
+   *   - acquireClient()
+   *
+   * Calls:
+   *   - createConnectConfig(), evictClient()
+   */
+  private connectNewClient(): Promise<Client> {
+    let config: ConnectConfig
+    try {
+      config = this.createConnectConfig()
+    } catch (error) {
+      return Promise.reject(error instanceof Error ? error : new Error(sanitizeErrorMessage(error)))
+    }
+
+    const epoch = this.connectionEpoch
+    return new Promise<Client>((resolveClient, rejectClient) => {
+      const client = new Client()
+      let settled = false
+
+      const clearIfCurrent = (): void => {
+        if (this.client === client) {
+          this.client = null
+          this.ready = false
+        }
+      }
+
+      const failBeforeReady = (error: Error): void => {
+        if (settled) return
+        settled = true
+        clearIfCurrent()
+        try {
+          client.end()
+        } catch {
+          // Ignore cleanup errors on failed handshakes.
+        }
+        rejectClient(error)
+      }
+
+      client.once('ready', () => {
+        if (settled || epoch !== this.connectionEpoch) {
+          failBeforeReady(new Error('SSH connection pool closed'))
+          return
+        }
+        settled = true
+        this.client = client
+        this.ready = true
+        resolveClient(client)
+      })
+
+      client.on('error', (error) => {
+        clearIfCurrent()
+        failBeforeReady(error)
+      })
+
+      client.on('close', () => {
+        clearIfCurrent()
+        failBeforeReady(new Error(`SSH connection to ${REMOTE_HOST} closed before handshake completed`))
+      })
+
+      client.on('end', () => {
+        clearIfCurrent()
+      })
+
+      try {
+        client.connect(config)
+      } catch (error) {
+        failBeforeReady(error instanceof Error ? error : new Error(sanitizeErrorMessage(error)))
+      }
+    })
+  }
+
+  /**
+   * Runs `client.exec()` with a timeout guard and returns the opened `ClientChannel`.
+   *
+   * @param {Client} client - Ready ssh2 client.
+   * @param {string} command - Fixed remote command string.
+   * @returns {Promise<ClientChannel>} Connected SSH exec channel.
+   *
+   * Called by:
+   *   - openExecChannel()
+   *
+   * Calls:
+   *   - client.exec()
+   */
+  private execOnClient(client: Client, command: string): Promise<ClientChannel> {
+    return new Promise<ClientChannel>((resolveChannel, rejectChannel) => {
+      let settled = false
+      const timer = setTimeout(() => {
+        if (settled) return
+        settled = true
+        rejectChannel(new Error(`Timed out opening remote SSH channel on ${REMOTE_HOST}`))
+      }, SSH_CONNECT_TIMEOUT_MS)
+
+      try {
+        client.exec(command, (error, channel) => {
+          clearTimeout(timer)
+          if (settled) {
+            channel?.close()
+            return
+          }
+          settled = true
+          if (error || !channel) {
+            rejectChannel(error ?? new Error('Failed to open remote SSH channel'))
+            return
+          }
+          resolveChannel(channel)
+        })
+      } catch (error) {
+        clearTimeout(timer)
+        if (!settled) {
+          settled = true
+          rejectChannel(error instanceof Error ? error : new Error(sanitizeErrorMessage(error)))
+        }
+      }
+    })
+  }
+
+  /**
+   * Removes and closes a specific SSH client instance.
+   *
+   * @param {Client} client - Client to evict from the pool.
+   * @returns {void}
+   *
+   * Called by:
+   *   - openExecChannel(), close()
+   *
+   * Calls:
+   *   - client.end()
+   */
+  private evictClient(client: Client): void {
+    if (this.client === client) {
+      this.client = null
+      this.ready = false
+    }
+    try {
+      client.end()
+    } catch {
+      // Ignore errors while tearing down stale SSH clients.
+    }
+  }
+}
+
+const sshPool = new DevserverSshPool()
+
+/**
+ * Maintains one newline-delimited JSON-RPC session over an isolated `ssh2` exec channel.
  */
 class CodexRpcSession {
-  private child: ChildProcessWithoutNullStreams | null = null
+  private channel: ClientChannel | null = null
   private stdoutBuffer = ''
   private stderrBuffer = ''
+  private exitCode: number | null = null
   private nextId = 1
   private pending = new Map<number, PendingRequest>()
   private notificationListeners = new Set<(message: JsonRpcMessage) => void>()
@@ -261,6 +1092,12 @@ class CodexRpcSession {
    * Starts the remote app-server and completes its initialization handshake.
    *
    * @returns {Promise<void>} Resolves when the session accepts requests.
+   *
+   * Called by:
+   *   - readRemoteAccount(), beginDevserverCodexLogin()
+   *
+   * Calls:
+   *   - launch(), request(), notify()
    */
   async initialize(): Promise<void> {
     await this.launch()
@@ -277,28 +1114,34 @@ class CodexRpcSession {
    * @param {string} method - Codex app-server method.
    * @param {unknown} params - JSON-serializable request parameters.
    * @returns {Promise<T>} Parsed method result.
+   *
+   * Called by:
+   *   - initialize(), readRemoteAccount(), beginDevserverCodexLogin()
+   *
+   * Calls:
+   *   - channel.write()
    */
   request<T>(method: string, params?: unknown): Promise<T> {
-    if (!this.child || this.closed || !this.child.stdin.writable) {
+    if (!this.channel || this.closed || !this.channel.writable) {
       return Promise.reject(new Error('Remote Codex session is not available'))
     }
 
     const id = this.nextId
     this.nextId += 1
 
-    return new Promise<T>((resolve, reject) => {
+    return new Promise<T>((resolveRequest, rejectRequest) => {
       const timer = setTimeout(() => {
         this.pending.delete(id)
-        reject(new Error(`Timed out while waiting for ${method}`))
+        rejectRequest(new Error(`Timed out while waiting for ${method}`))
       }, RPC_TIMEOUT_MS)
 
       this.pending.set(id, {
-        resolve: (value) => resolve(value as T),
-        reject,
+        resolve: (value) => resolveRequest(value as T),
+        reject: rejectRequest,
         timer
       })
 
-      this.child?.stdin.write(`${JSON.stringify({ id, method, params })}\n`)
+      this.channel?.write(`${JSON.stringify({ id, method, params })}\n`)
     })
   }
 
@@ -307,6 +1150,12 @@ class CodexRpcSession {
    *
    * @param {(message: JsonRpcMessage) => void} listener - Notification callback.
    * @returns {() => void} Unsubscribe callback.
+   *
+   * Called by:
+   *   - beginDevserverCodexLogin()
+   *
+   * Calls:
+   *   - None
    */
   onNotification(listener: (message: JsonRpcMessage) => void): () => void {
     this.notificationListeners.add(listener)
@@ -314,10 +1163,16 @@ class CodexRpcSession {
   }
 
   /**
-   * Subscribes to unexpected SSH or app-server termination.
+   * Subscribes to unexpected SSH channel or app-server termination.
    *
    * @param {(error: Error) => void} listener - Close callback.
    * @returns {() => void} Unsubscribe callback.
+   *
+   * Called by:
+   *   - beginDevserverCodexLogin()
+   *
+   * Calls:
+   *   - None
    */
   onClose(listener: (error: Error) => void): () => void {
     this.closeListeners.add(listener)
@@ -325,43 +1180,64 @@ class CodexRpcSession {
   }
 
   /**
-   * Ends the local SSH process, which also closes its isolated remote app-server.
+   * Ends the isolated SSH exec channel, which closes its remote app-server while keeping the SSH pool alive.
    *
    * @returns {void}
+   *
+   * Called by:
+   *   - readRemoteAccount(), beginDevserverCodexLogin()
+   *
+   * Calls:
+   *   - fail(), channel.end(), channel.signal(), channel.close()
    */
   close(): void {
     if (this.closed) return
     this.fail(new Error('Remote Codex session closed'))
-    this.child?.stdin.end()
-    this.child?.kill()
+    if (!this.channel) return
+    try {
+      this.channel.end()
+    } catch {
+      // Ignore write-after-end during channel teardown.
+    }
+    try {
+      this.channel.signal('TERM')
+    } catch {
+      // Ignore servers that do not accept SSH signal requests.
+    }
+    try {
+      this.channel.close()
+    } catch {
+      // Ignore already-closed channels.
+    }
   }
 
   /**
-   * Launches SSH with fixed arguments and a fixed remote command for the selected profile.
+   * Opens a fixed `exec` channel for the selected remote profile on the pooled SSH client.
    *
-   * @returns {Promise<void>} Resolves after the SSH process starts.
+   * @returns {Promise<void>} Resolves after the remote channel opens.
+   *
+   * Called by:
+   *   - initialize()
+   *
+   * Calls:
+   *   - sshPool.openExecChannel()
    */
-  private launch(): Promise<void> {
+  private async launch(): Promise<void> {
     const remoteCommand = `CODEX_HOME=${this.profile.codexHome} exec ${REMOTE_CODEX_BINARY} app-server --stdio`
-    this.child = spawn(
-      'ssh',
-      ['-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', REMOTE_HOST, remoteCommand],
-      { windowsHide: true, shell: false }
-    )
+    const channel = await sshPool.openExecChannel(remoteCommand)
+    this.channel = channel
 
-    this.child.stdout.setEncoding('utf8')
-    this.child.stderr.setEncoding('utf8')
-    this.child.stdout.on('data', (chunk: string) => this.handleStdout(chunk))
-    this.child.stderr.on('data', (chunk: string) => {
-      this.stderrBuffer = `${this.stderrBuffer}${chunk}`.slice(-2_000)
+    channel.setEncoding('utf8')
+    channel.stderr.setEncoding('utf8')
+    channel.on('data', (chunk: string | Buffer) => this.handleStdout(String(chunk)))
+    channel.stderr.on('data', (chunk: string | Buffer) => {
+      this.stderrBuffer = `${this.stderrBuffer}${String(chunk)}`.slice(-2_000)
     })
-    this.child.stdin.on('error', (error) => this.handleTransportError(error))
-    this.child.on('close', (code) => this.handleClose(code))
-
-    return new Promise((resolve, reject) => {
-      this.child?.once('spawn', resolve)
-      this.child?.once('error', reject)
+    channel.on('exit', (code: number | null) => {
+      if (typeof code === 'number') this.exitCode = code
     })
+    channel.on('error', (error: Error) => this.handleTransportError(error))
+    channel.on('close', () => this.handleClose(this.exitCode))
   }
 
   /**
@@ -370,16 +1246,28 @@ class CodexRpcSession {
    * @param {string} method - Notification method.
    * @param {unknown} params - JSON-serializable notification parameters.
    * @returns {void}
+   *
+   * Called by:
+   *   - initialize()
+   *
+   * Calls:
+   *   - channel.write()
    */
   private notify(method: string, params: unknown): void {
-    this.child?.stdin.write(`${JSON.stringify({ method, params })}\n`)
+    this.channel?.write(`${JSON.stringify({ method, params })}\n`)
   }
 
   /**
    * Splits streamed stdout into complete JSON lines and parses each message.
    *
-   * @param {string} chunk - New stdout text from SSH.
+   * @param {string} chunk - New stdout text from the SSH channel.
    * @returns {void}
+   *
+   * Called by:
+   *   - launch() data listener
+   *
+   * Calls:
+   *   - handleMessage()
    */
   private handleStdout(chunk: string): void {
     this.stdoutBuffer += chunk
@@ -401,6 +1289,12 @@ class CodexRpcSession {
    *
    * @param {JsonRpcMessage} message - Parsed app-server message.
    * @returns {void}
+   *
+   * Called by:
+   *   - handleStdout()
+   *
+   * Calls:
+   *   - Pending request callbacks and notification listeners
    */
   private handleMessage(message: JsonRpcMessage): void {
     if (typeof message.id === 'number') {
@@ -422,10 +1316,16 @@ class CodexRpcSession {
   }
 
   /**
-   * Rejects pending work and reports an unexpected process exit.
+   * Rejects pending work and reports an unexpected remote channel exit.
    *
-   * @param {number | null} code - SSH process exit code.
+   * @param {number | null} code - Remote process exit code when available.
    * @returns {void}
+   *
+   * Called by:
+   *   - launch() close listener
+   *
+   * Calls:
+   *   - sanitizeErrorMessage(), fail()
    */
   private handleClose(code: number | null): void {
     const detail = sanitizeErrorMessage(this.stderrBuffer)
@@ -437,14 +1337,24 @@ class CodexRpcSession {
   }
 
   /**
-   * Converts SSH stream errors such as EPIPE into an ordinary unavailable-account result.
+   * Converts SSH channel stream errors into an ordinary unavailable-account result.
    *
-   * @param {Error} error - Error emitted by the SSH stdin stream.
+   * @param {Error} error - Error emitted by the SSH exec channel.
    * @returns {void}
+   *
+   * Called by:
+   *   - launch() error listener
+   *
+   * Calls:
+   *   - sanitizeErrorMessage(), fail(), channel.close()
    */
   private handleTransportError(error: Error): void {
     this.fail(new Error(sanitizeErrorMessage(error)))
-    this.child?.kill()
+    try {
+      this.channel?.close()
+    } catch {
+      // Ignore cleanup errors on failed channels.
+    }
   }
 
   /**
@@ -452,6 +1362,12 @@ class CodexRpcSession {
    *
    * @param {Error} error - Sanitized session failure.
    * @returns {void}
+   *
+   * Called by:
+   *   - close(), handleClose(), handleTransportError()
+   *
+   * Calls:
+   *   - Pending reject callbacks and close listeners
    */
   private fail(error: Error): void {
     for (const pending of this.pending.values()) {
@@ -471,6 +1387,12 @@ class CodexRpcSession {
  *
  * @param {RemoteProfile} profile - Fixed account A or B profile.
  * @returns {Promise<CodexRemoteAccountUsage>} Normalized identity, quota, and reset-credit data.
+ *
+ * Called by:
+ *   - getDevserverCodexUsage()
+ *
+ * Calls:
+ *   - CodexRpcSession.initialize(), CodexRpcSession.request(), selectCodexSnapshot(), selectDisplayWindows()
  */
 async function readRemoteAccount(profile: RemoteProfile): Promise<CodexRemoteAccountUsage> {
   const session = new CodexRpcSession(profile)
@@ -537,6 +1459,12 @@ async function readRemoteAccount(profile: RemoteProfile): Promise<CodexRemoteAcc
  * Reads both fixed devserver accounts in parallel through isolated app-server sessions.
  *
  * @returns {Promise<CodexRemoteUsage>} Account A/B quota snapshot for the renderer.
+ *
+ * Called by:
+ *   - pollUsage() in src/main/index.ts
+ *
+ * Calls:
+ *   - readRemoteAccount()
  */
 export async function getDevserverCodexUsage(): Promise<CodexRemoteUsage> {
   const accounts = await Promise.all([
@@ -547,10 +1475,31 @@ export async function getDevserverCodexUsage(): Promise<CodexRemoteUsage> {
 }
 
 /**
+ * Closes the pooled native SSH connection to `devserver`.
+ *
+ * @returns {void}
+ *
+ * Called by:
+ *   - before-quit handler and settings toggle in src/main/index.ts
+ *
+ * Calls:
+ *   - sshPool.close()
+ */
+export function closeDevserverCodexConnections(): void {
+  sshPool.close()
+}
+
+/**
  * Starts a device-code login against the isolated auth directory for account A or B.
  *
  * @param {CodexRemoteAccountId} accountId - Fixed remote profile identifier.
  * @returns {Promise<CodexRemoteLoginHandle>} Challenge details and asynchronous completion handle.
+ *
+ * Called by:
+ *   - startCodexReauthentication() in src/main/index.ts
+ *
+ * Calls:
+ *   - CodexRpcSession.initialize(), CodexRpcSession.request()
  */
 export async function beginDevserverCodexLogin(
   accountId: CodexRemoteAccountId

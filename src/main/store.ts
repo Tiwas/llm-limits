@@ -4,6 +4,7 @@ interface StoreSchema {
   openaiKey: string
   codexRemoteEnabled: boolean
   geminiKey: string
+  gcloudEnabled: boolean
   anthropicKey: string
   updateFrequency: number
   timeFormat: '24h' | '12h'
@@ -37,6 +38,7 @@ const store = new Store<StoreSchema>({
     openaiKey: '',
     codexRemoteEnabled: true,
     geminiKey: '',
+    gcloudEnabled: false,
     anthropicKey: '',
     updateFrequency: 5,
     timeFormat: '24h',
