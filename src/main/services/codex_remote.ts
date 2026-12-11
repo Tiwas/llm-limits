@@ -1,7 +1,9 @@
+import { spawn } from 'child_process'
 import { createHmac, timingSafeEqual } from 'crypto'
 import { existsSync, readdirSync, readFileSync, statSync } from 'fs'
 import { homedir, userInfo } from 'os'
 import { isAbsolute, join, parse as parsePath, resolve } from 'path'
+import { Duplex } from 'stream'
 import {
   BaseAgent,
   Client,
@@ -91,6 +93,7 @@ interface ResolvedSshHostConfig {
   identityAgent: string | null
   knownHostsFiles: string[]
   proxyJump: string | null
+  proxyCommand: string | null
 }
 
 interface ProxyJumpHopSpec {
@@ -716,6 +719,7 @@ function parseSshConfigFile(
     identitiesOnly?: boolean
     identityAgent?: string
     proxyJump?: string
+    proxyCommand?: string
     identityFiles: string[]
     knownHostsFiles?: string[]
     globalKnownHostsFiles?: string[]
@@ -818,8 +822,13 @@ function parseSshConfigFile(
           }
           break
         case 'proxyjump':
-          if (state.proxyJump === undefined) {
+          if (state.proxyJump === undefined && state.proxyCommand === undefined) {
             state.proxyJump = tokens[0]
+          }
+          break
+        case 'proxycommand':
+          if (state.proxyCommand === undefined && state.proxyJump === undefined) {
+            state.proxyCommand = parsed.value
           }
           break
         case 'identityfile':
@@ -883,6 +892,7 @@ function resolveSshHostConfig(
     identitiesOnly?: boolean
     identityAgent?: string
     proxyJump?: string
+    proxyCommand?: string
     identityFiles: string[]
     knownHostsFiles?: string[]
     globalKnownHostsFiles?: string[]
@@ -958,6 +968,11 @@ function resolveSshHostConfig(
     }
   }
 
+  const resolvedProxyCommand =
+    state.proxyCommand && state.proxyCommand.trim().toLowerCase() !== 'none'
+      ? expandSshTokens(state.proxyCommand.trim(), tokenContext)
+      : null
+
   return {
     hostAlias,
     hostName,
@@ -968,7 +983,8 @@ function resolveSshHostConfig(
     identitiesOnly,
     identityAgent: resolvedIdentityAgent,
     knownHostsFiles: Array.from(new Set(knownHostsFiles)),
-    proxyJump: state.proxyJump ?? null
+    proxyJump: state.proxyJump ?? null,
+    proxyCommand: resolvedProxyCommand
   }
 }
 
@@ -1668,12 +1684,110 @@ function createFailureResult(
 }
 
 /**
+ * Launches a user-configured OpenSSH `ProxyCommand` hidden (`windowsHide: true`) and adapts its
+ * stdio streams into a `Duplex` socket suitable for `ssh2`'s `ConnectConfig.sock`.
+ * Only invoked when the local SSH config explicitly specifies a non-`none` `ProxyCommand`.
+ *
+ * @param {string} command - Token-expanded `ProxyCommand` from `~/.ssh/config`.
+ * @returns {{ sock: Duplex; close: () => void }} Duplex transport stream and teardown callback.
+ *
+ * Called by:
+ *   - DevserverSshPool.connectNewClient()
+ *
+ * Calls:
+ *   - spawn(), sanitizeErrorMessage()
+ */
+function createProxyCommandTransport(command: string): { sock: Duplex; close: () => void } {
+  const executable = process.platform === 'win32' ? process.env.ComSpec || 'cmd.exe' : '/bin/sh'
+  const args = process.platform === 'win32' ? ['/d', '/s', '/c', command] : ['-c', command]
+  const child = spawn(executable, args, {
+    windowsHide: true,
+    shell: false,
+    stdio: ['pipe', 'pipe', 'pipe']
+  })
+
+  let closed = false
+  const closeChild = (): void => {
+    if (closed) return
+    closed = true
+    try {
+      child.stdin.end()
+    } catch {
+      // Ignore stdin teardown errors.
+    }
+    try {
+      child.kill()
+    } catch {
+      // Ignore process kill errors.
+    }
+  }
+
+  let stderrTail = ''
+  child.stderr.setEncoding('utf8')
+  child.stderr.on('data', (chunk: string) => {
+    stderrTail = `${stderrTail}${chunk}`.slice(-500)
+  })
+
+  const sock = new Duplex({
+    read() {
+      child.stdout.resume()
+    },
+    write(chunk, encoding, callback) {
+      if (!child.stdin.writable) {
+        callback(new Error('ProxyCommand stdin is closed'))
+        return
+      }
+      child.stdin.write(chunk, encoding, callback)
+    },
+    final(callback) {
+      child.stdin.end(() => callback())
+    },
+    destroy(error, callback) {
+      closeChild()
+      callback(error)
+    }
+  })
+
+  child.stdout.on('data', (chunk: Buffer) => {
+    if (!sock.push(chunk)) {
+      child.stdout.pause()
+    }
+  })
+  child.stdout.on('end', () => {
+    if (!sock.destroyed && !sock.readableEnded) {
+      sock.push(null)
+    }
+  })
+  child.stdin.on('error', (error) => {
+    sock.destroy(error)
+  })
+  child.on('error', (error) => {
+    sock.destroy(error)
+  })
+  child.on('close', (code) => {
+    if (code && code !== 0 && !closed) {
+      const detail = sanitizeErrorMessage(stderrTail)
+      sock.destroy(
+        new Error(detail === 'Unknown error' ? `ProxyCommand exited with code ${code}` : detail)
+      )
+      return
+    }
+    if (!sock.destroyed && !sock.readableEnded) {
+      sock.push(null)
+    }
+  })
+
+  return { sock, close: closeChild }
+}
+
+/**
  * Manages one pooled, persistent native Node.js SSH connection to `devserver`.
  * Multiplexes isolated `codex app-server` exec channels without spawning OS processes.
  */
 class DevserverSshPool {
   private client: Client | null = null
   private jumpClients: Client[] = []
+  private proxyCleanups: Array<() => void> = []
   private ready = false
   private connecting: Promise<Client> | null = null
   private connectionEpoch = 0
@@ -1764,7 +1878,7 @@ class DevserverSshPool {
    * Calls:
    *   - loadKnownHostKeys(), resolveSshAuthMethods(), buildServerHostKeyAlgorithms(), verifyKnownHostKey()
    */
-  private createConnectConfig(resolved: ResolvedSshHostConfig, sock?: ClientChannel): ConnectConfig {
+  private createConnectConfig(resolved: ResolvedSshHostConfig, sock?: Duplex): ConnectConfig {
     const knownKeys = loadKnownHostKeys(resolved)
     if (knownKeys.allowedKeys.length === 0) {
       throw new Error(`No trusted SSH host key found in known_hosts for ${resolved.hostAlias} (${resolved.hostName})`)
@@ -1802,7 +1916,7 @@ class DevserverSshPool {
   private connectSingleClient(
     resolved: ResolvedSshHostConfig,
     epoch: number,
-    sock?: ClientChannel
+    sock?: Duplex
   ): Promise<Client> {
     let config: ConnectConfig
     try {
@@ -1913,9 +2027,18 @@ class DevserverSshPool {
     const epoch = this.connectionEpoch
     const chain = resolveSshJumpChain(REMOTE_HOST)
     const openedClients: Client[] = []
+    const openedProxies: Array<() => void> = []
 
     try {
-      let currentClient = await this.connectSingleClient(chain[0], epoch)
+      const firstHop = chain[0]
+      let firstSock: Duplex | undefined
+      if (firstHop.proxyCommand) {
+        const proxyTransport = createProxyCommandTransport(firstHop.proxyCommand)
+        openedProxies.push(proxyTransport.close)
+        firstSock = proxyTransport.sock
+      }
+
+      let currentClient = await this.connectSingleClient(firstHop, epoch, firstSock)
       openedClients.push(currentClient)
 
       for (let index = 1; index < chain.length; index += 1) {
@@ -1945,6 +2068,7 @@ class DevserverSshPool {
       const intermediateClients = openedClients.slice(0, -1)
       this.client = targetClient
       this.jumpClients = intermediateClients
+      this.proxyCleanups = openedProxies
       this.ready = true
 
       const onChainDisconnect = (): void => {
@@ -1962,6 +2086,7 @@ class DevserverSshPool {
       return targetClient
     } catch (error) {
       this.closeClients(openedClients)
+      this.runCleanups(openedProxies)
       throw error
     }
   }
@@ -2035,6 +2160,28 @@ class DevserverSshPool {
   }
 
   /**
+   * Executes proxy teardown callbacks safely.
+   *
+   * @param {Array<() => void>} cleanups - Cleanup callbacks for any active ProxyCommand processes.
+   * @returns {void}
+   *
+   * Called by:
+   *   - connectNewClient(), evictClient()
+   *
+   * Calls:
+   *   - Each cleanup callback
+   */
+  private runCleanups(cleanups: Array<() => void>): void {
+    for (const cleanup of cleanups) {
+      try {
+        cleanup()
+      } catch {
+        // Ignore teardown errors on proxy processes.
+      }
+    }
+  }
+
+  /**
    * Removes and closes a specific SSH client instance along with any associated jump-host clients.
    *
    * @param {Client} client - Target client to evict from the pool.
@@ -2044,15 +2191,18 @@ class DevserverSshPool {
    *   - openExecChannel(), close(), connectNewClient() disconnect handlers
    *
    * Calls:
-   *   - closeClients()
+   *   - closeClients(), runCleanups()
    */
   private evictClient(client: Client): void {
     if (this.client === client) {
       const chainToClose = [...this.jumpClients, client]
+      const cleanupsToRun = this.proxyCleanups
       this.client = null
       this.jumpClients = []
+      this.proxyCleanups = []
       this.ready = false
       this.closeClients(chainToClose)
+      this.runCleanups(cleanupsToRun)
       return
     }
     this.closeClients([client])
