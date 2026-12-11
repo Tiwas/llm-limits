@@ -64,6 +64,15 @@ interface RemoteProfile {
   codexHome: string
 }
 
+interface SshTokenContext {
+  hostAlias: string
+  hostName: string
+  port: number
+  remoteUser: string
+  localUser: string
+  homeDir: string
+}
+
 interface ResolvedSshHostConfig {
   hostAlias: string
   hostName: string
@@ -234,25 +243,64 @@ function normalizeResetAt(value: unknown): string | null {
 }
 
 /**
- * Expands leading `~` and OpenSSH path tokens into a local filesystem path.
+ * Expands supported OpenSSH `%` tokens in a single pass.
+ *
+ * @param {string} rawValue - Raw path or directive value that may contain `%` tokens.
+ * @param {SshTokenContext} context - Resolved host, port, and user values.
+ * @returns {string} Value with supported OpenSSH tokens expanded.
+ *
+ * Called by:
+ *   - expandLocalSshPath()
+ *
+ * Calls:
+ *   - None
+ */
+function expandSshTokens(rawValue: string, context: SshTokenContext): string {
+  return rawValue.replace(/%(.)/g, (match, token: string) => {
+    switch (token) {
+      case '%':
+        return '%'
+      case 'd':
+        return context.homeDir
+      case 'h':
+        return context.hostName
+      case 'n':
+        return context.hostAlias
+      case 'p':
+        return String(context.port)
+      case 'r':
+        return context.remoteUser
+      case 'u':
+        return context.localUser
+      default:
+        return match
+    }
+  })
+}
+
+/**
+ * Expands OpenSSH tokens and leading `~` into an absolute local filesystem path.
  *
  * @param {string} rawPath - Path string from `~/.ssh/config`.
  * @param {string} sshDir - Base `~/.ssh` directory for relative paths.
+ * @param {SshTokenContext} [tokenContext] - Optional resolved host/user context for `%` token expansion.
  * @returns {string} Resolved absolute path on the local host.
  *
  * Called by:
  *   - parseSshConfigFile(), resolveSshHostConfig()
  *
  * Calls:
- *   - homedir(), resolve(), isAbsolute()
+ *   - expandSshTokens(), homedir(), resolve(), isAbsolute()
  */
-function expandLocalSshPath(rawPath: string, sshDir: string): string {
-  const trimmed = rawPath.trim().replace(/^"(.*)"$/, '$1')
-  if (trimmed === '~') return homedir()
-  if (trimmed.startsWith('~/') || trimmed.startsWith('~\\')) {
-    return join(homedir(), trimmed.slice(2))
+function expandLocalSshPath(rawPath: string, sshDir: string, tokenContext?: SshTokenContext): string {
+  const unquoted = rawPath.trim().replace(/^"(.*)"$/, '$1')
+  const expanded = tokenContext ? expandSshTokens(unquoted, tokenContext) : unquoted
+  const home = tokenContext?.homeDir ?? homedir()
+  if (expanded === '~') return home
+  if (expanded.startsWith('~/') || expanded.startsWith('~\\')) {
+    return join(home, expanded.slice(2))
   }
-  return isAbsolute(trimmed) ? trimmed : resolve(sshDir, trimmed)
+  return isAbsolute(expanded) ? expanded : resolve(sshDir, expanded)
 }
 
 /**
@@ -306,7 +354,78 @@ function matchesHostPatterns(candidate: string, patterns: string[]): boolean {
 }
 
 /**
- * Splits an OpenSSH config line into a directive key and its unquoted value string.
+ * Removes inline `#` comments outside double-quoted strings from an OpenSSH config line.
+ *
+ * @param {string} line - Raw line from an SSH config file.
+ * @returns {string} Line text up to the first unquoted `#`.
+ *
+ * Called by:
+ *   - parseSshConfigLine()
+ *
+ * Calls:
+ *   - None
+ */
+function stripUnquotedSshComment(line: string): string {
+  let inQuotes = false
+  for (let index = 0; index < line.length; index += 1) {
+    const ch = line[index]
+    if (ch === '"') {
+      inQuotes = !inQuotes
+      continue
+    }
+    if (!inQuotes && ch === '#') {
+      return line.slice(0, index)
+    }
+  }
+  return line
+}
+
+/**
+ * Splits an OpenSSH directive value into whitespace-separated tokens while preserving double-quoted text.
+ *
+ * @param {string} rawValue - Directive value after comment stripping.
+ * @returns {string[]} Unquoted tokens in order.
+ *
+ * Called by:
+ *   - parseSshConfigFile()
+ *
+ * Calls:
+ *   - None
+ */
+function splitSshValueTokens(rawValue: string): string[] {
+  const tokens: string[] = []
+  let current = ''
+  let inQuotes = false
+  let hasToken = false
+
+  for (let index = 0; index < rawValue.length; index += 1) {
+    const ch = rawValue[index]
+    if (ch === '"') {
+      inQuotes = !inQuotes
+      hasToken = true
+      continue
+    }
+    if (!inQuotes && /\s/.test(ch)) {
+      if (hasToken) {
+        tokens.push(current)
+        current = ''
+        hasToken = false
+      }
+      continue
+    }
+    current += ch
+    hasToken = true
+  }
+
+  if (hasToken) {
+    tokens.push(current)
+  }
+
+  return tokens
+}
+
+/**
+ * Splits an OpenSSH config line into a directive key and its comment-stripped value string.
  *
  * @param {string} line - Raw line from an SSH config file.
  * @returns {{ key: string; value: string } | null} Parsed key/value or null for comments/blank lines.
@@ -315,18 +434,21 @@ function matchesHostPatterns(candidate: string, patterns: string[]): boolean {
  *   - parseSshConfigFile()
  *
  * Calls:
- *   - None
+ *   - stripUnquotedSshComment()
  */
 function parseSshConfigLine(line: string): { key: string; value: string } | null {
-  const trimmed = line.trim()
-  if (!trimmed || trimmed.startsWith('#')) return null
+  const trimmed = stripUnquotedSshComment(line).trim()
+  if (!trimmed) return null
 
   const match = /^([A-Za-z][A-Za-z0-9]*)(?:\s*=\s*|\s+)(.+)$/.exec(trimmed)
   if (!match) return null
 
+  const value = match[2].trim()
+  if (!value) return null
+
   return {
     key: match[1].toLowerCase(),
-    value: match[2].trim().replace(/^"(.*)"$/, '$1')
+    value
   }
 }
 
@@ -344,7 +466,7 @@ function parseSshConfigLine(line: string): { key: string; value: string } | null
  *   - resolveSshHostConfig(), parseSshConfigFile() (recursively for Include)
  *
  * Calls:
- *   - existsSync(), readFileSync(), parseSshConfigLine(), matchesHostPatterns(), expandLocalSshPath()
+ *   - existsSync(), readFileSync(), parseSshConfigLine(), splitSshValueTokens(), matchesHostPatterns(), expandLocalSshPath()
  */
 function parseSshConfigFile(
   filePath: string,
@@ -377,9 +499,11 @@ function parseSshConfigFile(
     const parsed = parseSshConfigLine(rawLine)
     if (!parsed) continue
 
+    const tokens = splitSshValueTokens(parsed.value)
+    if (tokens.length === 0) continue
+
     if (parsed.key === 'host') {
-      const patterns = parsed.value.split(/\s+/).filter(Boolean)
-      activeBlockMatches = matchesHostPatterns(hostAlias, patterns)
+      activeBlockMatches = matchesHostPatterns(hostAlias, tokens)
       continue
     }
 
@@ -392,21 +516,21 @@ function parseSshConfigFile(
 
     switch (parsed.key) {
       case 'include': {
-        for (const target of parsed.value.split(/\s+/).filter(Boolean)) {
+        for (const target of tokens) {
           if (/[*?]/.test(target)) continue
           parseSshConfigFile(expandLocalSshPath(target, sshDir), hostAlias, sshDir, visited, state)
         }
         break
       }
       case 'hostname':
-        if (!state.hostName) state.hostName = parsed.value
+        if (!state.hostName) state.hostName = tokens[0]
         break
       case 'user':
-        if (!state.user) state.user = parsed.value
+        if (!state.user) state.user = tokens[0]
         break
       case 'port': {
         if (state.port === undefined) {
-          const parsedPort = Number.parseInt(parsed.value, 10)
+          const parsedPort = Number.parseInt(tokens[0], 10)
           if (Number.isInteger(parsedPort) && parsedPort >= 1 && parsedPort <= 65535) {
             state.port = parsedPort
           }
@@ -415,21 +539,21 @@ function parseSshConfigFile(
       }
       case 'identitiesonly':
         if (state.identitiesOnly === undefined) {
-          state.identitiesOnly = parsed.value.toLowerCase() === 'yes'
+          state.identitiesOnly = tokens[0].toLowerCase() === 'yes'
         }
         break
       case 'identityagent':
         if (state.identityAgent === undefined) {
-          state.identityAgent = parsed.value
+          state.identityAgent = tokens[0]
         }
         break
       case 'identityfile':
-        state.identityFiles.push(expandLocalSshPath(parsed.value, sshDir))
+        state.identityFiles.push(tokens[0])
         break
       case 'userknownhostsfile':
-        for (const knownPath of parsed.value.split(/\s+/).filter(Boolean)) {
+        for (const knownPath of tokens) {
           if (knownPath.toLowerCase() !== 'none') {
-            state.knownHostsFiles.push(expandLocalSshPath(knownPath, sshDir))
+            state.knownHostsFiles.push(knownPath)
           }
         }
         break
@@ -449,10 +573,11 @@ function parseSshConfigFile(
  *   - DevserverSshPool.createConnectConfig()
  *
  * Calls:
- *   - homedir(), userInfo(), parseSshConfigFile()
+ *   - homedir(), userInfo(), parseSshConfigFile(), expandLocalSshPath()
  */
 function resolveSshHostConfig(hostAlias: string): ResolvedSshHostConfig {
-  const sshDir = join(homedir(), '.ssh')
+  const homeDir = homedir()
+  const sshDir = join(homeDir, '.ssh')
   const state: {
     hostName?: string
     port?: number
@@ -468,6 +593,34 @@ function resolveSshHostConfig(hostAlias: string): ResolvedSshHostConfig {
 
   parseSshConfigFile(join(sshDir, 'config'), hostAlias, sshDir, new Set<string>(), state)
 
+  let localUser = ''
+  try {
+    localUser = userInfo().username
+  } catch {
+    localUser = process.env.USERNAME || process.env.USER || ''
+  }
+
+  const hostName = state.hostName
+    ? state.hostName.replace(/%(.)/g, (match, token: string) => {
+        if (token === '%') return '%'
+        if (token === 'h') return hostAlias
+        return match
+      })
+    : hostAlias
+  const port = state.port ?? 22
+  const remoteUser = state.user || localUser
+  const tokenContext: SshTokenContext = {
+    hostAlias,
+    hostName,
+    port,
+    remoteUser,
+    localUser,
+    homeDir
+  }
+
+  const expandedIdentityFiles = state.identityFiles.map((rawPath) =>
+    expandLocalSshPath(rawPath, sshDir, tokenContext)
+  )
   const defaultIdentityFiles = [
     join(sshDir, 'id_ed25519'),
     join(sshDir, 'id_ecdsa'),
@@ -475,30 +628,36 @@ function resolveSshHostConfig(hostAlias: string): ResolvedSshHostConfig {
   ]
   const identitiesOnly = state.identitiesOnly === true
   const identityFiles =
-    identitiesOnly && state.identityFiles.length > 0
-      ? state.identityFiles
-      : [...state.identityFiles, ...defaultIdentityFiles]
+    identitiesOnly && expandedIdentityFiles.length > 0
+      ? expandedIdentityFiles
+      : [...expandedIdentityFiles, ...defaultIdentityFiles]
 
+  const expandedKnownHostsFiles = state.knownHostsFiles.map((rawPath) =>
+    expandLocalSshPath(rawPath, sshDir, tokenContext)
+  )
   const knownHostsFiles =
-    state.knownHostsFiles.length > 0
-      ? state.knownHostsFiles
+    expandedKnownHostsFiles.length > 0
+      ? expandedKnownHostsFiles
       : [join(sshDir, 'known_hosts'), join(sshDir, 'known_hosts2')]
 
-  let defaultUsername = ''
-  try {
-    defaultUsername = userInfo().username
-  } catch {
-    defaultUsername = process.env.USERNAME || process.env.USER || ''
+  let resolvedIdentityAgent: string | null = null
+  if (state.identityAgent) {
+    const lowerAgent = state.identityAgent.toLowerCase()
+    if (lowerAgent === 'none' || lowerAgent === 'ssh_auth_sock' || state.identityAgent.startsWith('\\\\.\\pipe\\')) {
+      resolvedIdentityAgent = state.identityAgent
+    } else {
+      resolvedIdentityAgent = expandLocalSshPath(state.identityAgent, sshDir, tokenContext)
+    }
   }
 
   return {
     hostAlias,
-    hostName: state.hostName || hostAlias,
-    port: state.port ?? 22,
-    user: state.user || defaultUsername,
+    hostName,
+    port,
+    user: remoteUser,
     identityFiles: Array.from(new Set(identityFiles)),
     identitiesOnly,
-    identityAgent: state.identityAgent ?? null,
+    identityAgent: resolvedIdentityAgent,
     knownHostsFiles: Array.from(new Set(knownHostsFiles))
   }
 }
